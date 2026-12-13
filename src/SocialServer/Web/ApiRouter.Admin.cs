@@ -14,6 +14,8 @@ namespace Social.Web
                 throw new ApiException(404, "unknown-endpoint", "Unknown endpoint");
             if (sub == "overview") { RequireMethod(ctx.Req.Method, "GET"); RequireModerator(ctx.User); HandleAdminOverview(ctx); return; }
             if (sub == "storage") { RequireMethod(ctx.Req.Method, "GET"); RequireAdmin(ctx.User); HandleAdminStorage(ctx); return; }
+            if (sub == "storage/orphans/preview") { RequireMethod(ctx.Req.Method, "POST"); RequireAdmin(ctx.User); HandleAdminStorageOrphanPreview(ctx); return; }
+            if (sub == "storage/orphans/delete") { RequireMethod(ctx.Req.Method, "POST"); RequireAdmin(ctx.User); HandleAdminStorageOrphanDelete(ctx); return; }
             if (sub == "users") { RequireMethod(ctx.Req.Method, "GET"); RequirePermission(ctx.User, Perms.Users); HandleAdminUsers(ctx); return; }
             if (sub == "badges/recalc") { RequireMethod(ctx.Req.Method, "POST"); RequireAdmin(ctx.User); HandleAdminBadgesRecalc(ctx); return; }
             if (sub == "notify-test") { RequireMethod(ctx.Req.Method, "POST"); RequireAdmin(ctx.User); HandleAdminNotifyTest(ctx); return; }
@@ -71,6 +73,10 @@ namespace Social.Web
             b.Prop("orphanBytes", audit.OrphanBytes);
             b.Prop("orphanCount", audit.Orphans.Count);
             b.Prop("missingCount", audit.Missing.Count);
+            // the cleanup form opens on these, so the panel does not need a
+            // second call to learn its own defaults
+            b.Prop("cleanupDays", _cfg.StorageCleanupDays);
+            b.Prop("cleanupMax", _cfg.StorageCleanupMax);
 
             b.Name("folders").BeginArray();
             for (int i = 0; i < audit.Folders.Count; i++)
@@ -119,6 +125,121 @@ namespace Social.Web
             }
             b.EndArray();
 
+            SendOk(ctx, b);
+        }
+
+        // ---- orphan cleanup: preview, then delete
+
+        // The panel shows a confirm list, not a dump of the disk: the totals are
+        // exact, the list is the biggest few hundred so the reply stays small.
+        private const int OrphanPreviewListed = 200;
+
+        /// <summary>
+        /// Days of grace a cleanup asked for, clamped, falling back to the setting.
+        /// The body is the only place it can come from, and it is a number, never a
+        /// list of files - what goes is decided here, not by the browser.
+        /// </summary>
+        private int CleanupDays(ApiCtx ctx)
+        {
+            int days = Json.GetInt(ctx.Body, "olderThanDays", _cfg.StorageCleanupDays);
+            if (days < 0) days = 0;
+            if (days > 3650) days = 3650;
+            return days;
+        }
+
+        private int CleanupMax()
+        {
+            int max = _cfg.StorageCleanupMax;
+            if (max < 1) max = 1;
+            if (max > 5000) max = 5000;
+            return max;
+        }
+
+        /// <summary>
+        /// Dry run of the orphan cleanup: which unreferenced files would go, how
+        /// many and how many bytes. It deletes nothing, and that is the point - the
+        /// operator gets to see the list before the button that acts on it exists.
+        /// The age filter keeps a picture written a minute ago out of the list, so
+        /// an upload whose record is not saved yet is never a candidate.
+        /// </summary>
+        private void HandleAdminStorageOrphanPreview(ApiCtx ctx)
+        {
+            int days = CleanupDays(ctx);
+            int max = CleanupMax();
+            StorageAudit audit = _store.AuditStorage(1);
+            List<StorageFile> candidates = StorageScan.OlderThan(audit, days);
+
+            long bytes = 0;
+            for (int i = 0; i < candidates.Count; i++) bytes += candidates[i].Bytes;
+
+            JsonBuilder b = new JsonBuilder(16384);
+            b.BeginObject();
+            b.Prop("olderThanDays", days);
+            b.Prop("count", candidates.Count);
+            b.Prop("bytes", bytes);
+            b.Prop("limit", max);
+            b.Prop("capped", candidates.Count > max);
+            b.Prop("listed", Math.Min(candidates.Count, OrphanPreviewListed));
+
+            b.Name("files").BeginArray();
+            for (int i = 0; i < candidates.Count && i < OrphanPreviewListed; i++)
+            {
+                StorageFile f = candidates[i];
+                b.BeginObject();
+                b.Prop("path", f.Path);
+                b.Prop("bytes", f.Bytes);
+                b.Prop("modified", Util.Iso(f.Modified));
+                b.EndObject();
+            }
+            b.EndArray();
+
+            SendOk(ctx, b);
+        }
+
+        /// <summary>
+        /// Deletes orphans, but only ones this request re-discovered itself: the
+        /// browser's preview may be minutes old, and in that time a file could have
+        /// become referenced (a draft posted, a picture attached) or a new file
+        /// could have landed. So the audit runs again here and the client's list is
+        /// never consulted. The per-call cap is the second guard: one click cleans
+        /// a batch, it cannot empty a folder that grew for a year.
+        /// </summary>
+        private void HandleAdminStorageOrphanDelete(ApiCtx ctx)
+        {
+            int days = CleanupDays(ctx);
+            int max = CleanupMax();
+            StorageAudit audit = _store.AuditStorage(1);
+            List<StorageFile> candidates = StorageScan.OlderThan(audit, days);
+
+            int eligible = candidates.Count;
+            int attempt = Math.Min(eligible, max);
+            int deleted = 0;
+            long bytes = 0;
+            for (int i = 0; i < attempt; i++)
+            {
+                StorageFile f = candidates[i];
+                // MediaStore owns the path check; this list came from a walk of the
+                // folder, but a folder is not something a web request may trust
+                if (!_media.TryDelete("/media/" + f.Path)) continue;
+                deleted++;
+                bytes += f.Bytes;
+            }
+
+            int remaining = eligible - deleted;
+            if (deleted > 0)
+                Log.Warn("STORAGE", "@" + ctx.User.Username + " deleted " + deleted + " orphan file(s), " +
+                         MediaStore.HumanSize(bytes) + " older than " + days + " day(s)" +
+                         (remaining > 0 ? "; " + remaining + " left for the next batch" : ""));
+
+            JsonBuilder b = new JsonBuilder(256);
+            b.BeginObject();
+            b.Prop("deleted", deleted);
+            b.Prop("bytes", bytes);
+            b.Prop("olderThanDays", days);
+            b.Prop("eligible", eligible);
+            b.Prop("limit", max);
+            b.Prop("capped", eligible > max);
+            b.Prop("remaining", remaining);
             SendOk(ctx, b);
         }
 

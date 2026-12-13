@@ -26,7 +26,9 @@ namespace Social.Core
     /// files that are gone).
     ///
     /// Deliberately read-only. Deleting is a decision, and an audit that also deletes
-    /// is an audit nobody runs on a live server.
+    /// is an audit nobody runs on a live server. The Storage panel previews a cleanup
+    /// with <see cref="StorageScan.OlderThan"/> and then calls an endpoint that
+    /// re-scans; nothing in this file ever removes a file.
     /// </summary>
     public sealed class StorageAudit
     {
@@ -153,6 +155,32 @@ namespace Social.Core
 
             if (missing != null) audit.Missing = missing;
             return audit;
+        }
+
+        /// <summary>
+        /// The orphans that are old enough to be deleted: unreferenced *and*
+        /// untouched for <paramref name="days"/> days. Age is the cheapest guard
+        /// there is against a race - a picture can be on disk a moment before its
+        /// record is saved, so "unreferenced right now" is not the same question
+        /// as "unreferenced for a week", and only the second one is safe to act on.
+        /// The list comes back biggest first, straight from the audit's order.
+        /// </summary>
+        public static List<StorageFile> OlderThan(StorageAudit audit, int days)
+        {
+            List<StorageFile> list = new List<StorageFile>();
+            if (audit == null) return list;
+            if (days < 0) days = 0;
+            DateTime cutoff = DateTime.UtcNow.AddDays(-(double)days);
+            for (int i = 0; i < audit.Orphans.Count; i++)
+            {
+                StorageFile f = audit.Orphans[i];
+                // a file whose timestamp could not be read has no provable age,
+                // so it is never a candidate however long it has been sitting there
+                if (f.Modified == DateTime.MinValue) continue;
+                if (f.Modified >= cutoff) continue;
+                list.Add(f);
+            }
+            return list;
         }
 
         /// <summary>

@@ -311,6 +311,13 @@ namespace Social.Core
         public string Font = "system";
         // sound set: theme (follow the template) | classic | arcade | acoustic | minimal | chiptune | deep
         public string SoundPack = "theme";
+        // orphan cleanup: how old an unreferenced media file has to be before the
+        // Storage panel offers to delete it. Age is the guard against a picture
+        // that is unreferenced only because its record is still being written.
+        public int StorageCleanupDays = 7;
+        // the most files one click may remove. A cap, not a target: a folder that
+        // grew for a year is cleaned in batches the operator sees each time.
+        public int StorageCleanupMax = 500;
 
         public bool Degraded;
         public string DegradedReason = "";
@@ -662,6 +669,8 @@ namespace Social.Core
                     else if (key == "effectsenabled") EffectsEnabled = Bool(val, EffectsEnabled);
                     else if (key == "font") Font = NormalizeFont(val);
                     else if (key == "soundpack") SoundPack = NormalizePack(val);
+                    else if (key == "storagecleanupdays") StorageCleanupDays = Int(val, StorageCleanupDays);
+                    else if (key == "storagecleanupmax") StorageCleanupMax = Int(val, StorageCleanupMax);
                     break;
             }
         }
@@ -757,6 +766,12 @@ namespace Social.Core
             if (TransferTtlMin > 240) TransferTtlMin = 240;
             if (BackupKeep < 1) BackupKeep = 1;
             if (SaveDebounceMs < 100) SaveDebounceMs = 100;
+            // the cleanup window and the per-click cap, clamped here so an ini
+            // file cannot set them to something the panel would have to explain
+            if (StorageCleanupDays < 0) StorageCleanupDays = 0;
+            if (StorageCleanupDays > 3650) StorageCleanupDays = 3650;
+            if (StorageCleanupMax < 1) StorageCleanupMax = 1;
+            if (StorageCleanupMax > 5000) StorageCleanupMax = 5000;
             if (string.IsNullOrEmpty(CookieName)) CookieName = "sid";
             if (PublicBasePath == "/") PublicBasePath = "";
             if (PublicBasePath.Length > 0 && !PublicBasePath.StartsWith("/", StringComparison.Ordinal))

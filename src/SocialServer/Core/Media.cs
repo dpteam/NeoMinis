@@ -434,19 +434,32 @@ namespace Social.Core
 
         public void Delete(string url)
         {
-            if (string.IsNullOrEmpty(url) || !url.StartsWith("/media/", StringComparison.Ordinal)) return;
+            TryDelete(url);
+        }
+
+        /// <summary>
+        /// Same safe path check as <see cref="Delete"/>, but says whether the file
+        /// is really gone. A cleanup that reports "deleted 12 files" has to count
+        /// files that left the disk, not files it meant to remove; a vanished file
+        /// or a locked one is not a deletion.
+        /// </summary>
+        public bool TryDelete(string url)
+        {
+            if (string.IsNullOrEmpty(url) || !url.StartsWith("/media/", StringComparison.Ordinal)) return false;
             try
             {
                 string rel = url.Substring("/media/".Length).Replace('/', Path.DirectorySeparatorChar);
-                if (rel.IndexOf("..", StringComparison.Ordinal) >= 0) return;
+                if (rel.IndexOf("..", StringComparison.Ordinal) >= 0) return false;
                 string path = Path.GetFullPath(Path.Combine(_cfg.MediaDir, rel));
                 string root = Path.GetFullPath(_cfg.MediaDir);
                 if (!root.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal))
                     root += Path.DirectorySeparatorChar;
-                if (!path.StartsWith(root, StringComparison.OrdinalIgnoreCase)) return;
-                if (File.Exists(path)) File.Delete(path);
+                if (!path.StartsWith(root, StringComparison.OrdinalIgnoreCase)) return false;
+                if (!File.Exists(path)) return false;
+                File.Delete(path);
+                return true;
             }
-            catch { }
+            catch { return false; }
         }
     }
 }
