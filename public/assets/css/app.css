@@ -1669,6 +1669,58 @@ table.table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
 .chat-send:hover { background: var(--accent-hi); }
 .chat-send:disabled { opacity: .6; cursor: default; }
 
+/* The clock sits on the shoulder of the send button instead of beside it: the
+   composer row is three controls wide (attach, emoji, send) and that rule is
+   what keeps it usable on a phone. The slot is exactly the send button's width,
+   so nothing in the row moves. */
+.chat-send-slot { position: relative; flex: 0 0 36px; display: flex; align-items: flex-end; }
+.chat-clock {
+  position: absolute; top: -7px; right: -5px;
+  width: 20px; height: 20px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid var(--border); border-radius: 50%;
+  background: var(--panel); color: var(--muted);
+  font-size: 9px; line-height: 1; cursor: pointer;
+}
+.chat-clock:hover { color: var(--accent); border-color: var(--accent); }
+.chat-clock.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+/* what this conversation has waiting for its hour */
+.chat-sched { display: flex; flex-direction: column; gap: 2px; margin-bottom: 6px; }
+.chat-sched-row {
+  display: flex; align-items: center; gap: 6px;
+  padding: 4px 8px; border-radius: var(--radius-sm); font-size: 11.5px;
+  background: var(--hover); border-left: 3px solid var(--accent-lo);
+}
+.chat-sched-row.fresh { background: var(--accent-soft); border-left-color: var(--accent); }
+.chat-sched-row i { color: var(--accent); flex: 0 0 auto; }
+.chat-sched-row b { flex: 0 0 auto; font-weight: 600; color: var(--accent-lo); }
+.chat-sched-row span {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; color: var(--muted);
+}
+.chat-sched-row .icon-btn { padding: 1px 4px; font-size: 10px; opacity: .6; }
+.chat-sched-row .icon-btn:hover { opacity: 1; }
+.chat-sched-more { padding: 1px 8px 0; color: var(--muted); font-size: 10.5px; }
+
+/* the "when" panel: in the flow above the row, so it never covers the message
+   being answered */
+.chat-when {
+  padding: 7px 8px; margin-bottom: 6px; border-radius: 8px;
+  background: var(--hover); font-size: 11.5px;
+}
+.chat-when-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.chat-when-row > i { color: var(--accent); font-size: 11px; }
+.chat-when-row > label { color: var(--muted); }
+.chat-when-row input {
+  flex: 1 1 150px; min-width: 0; height: 30px; padding: 0 8px;
+  border: 1px solid var(--field-border); border-radius: var(--radius-sm);
+  background: var(--field); color: var(--text); outline: none;
+  font: inherit; font-size: 12px;
+}
+.chat-when-row input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.chat-when-hint { margin-top: 4px; color: var(--muted); font-size: 10.5px; }
+
 .chat-reply, .chat-attach {
   display: flex; align-items: center; gap: 8px;
   margin-bottom: 7px; padding: 5px 8px;

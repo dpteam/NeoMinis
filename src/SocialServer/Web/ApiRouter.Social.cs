@@ -1879,6 +1879,12 @@ namespace Social.Web
             b.Name("pinned").BeginArray();
             for (int i = 0; i < pinned.Count; i++) b.Raw(MessageView(pinned[i], ctx.User));
             b.EndArray();
+            // what this conversation has waiting for its hour, so the strip above the
+            // composer is right without a second request on every poll
+            List<ScheduledMessage> waiting = _store.ScheduledMessagesFor(ctx.User.Id, other.Id);
+            b.Name("scheduled").BeginArray();
+            for (int i = 0; i < waiting.Count; i++) b.Raw(ScheduledView(waiting[i]));
+            b.EndArray();
             b.Prop("rev", _store.ConversationRev(ctx.User.Id, other.Id));
             SendOk(ctx, b);
         }
@@ -2030,6 +2036,171 @@ namespace Social.Web
                 if (n.Type == "message" && n.Actor == from && n.Created >= cutoff) return;
             }
             _store.Notify(to, from, "message", "sent you a message", "#/im/" + from);
+        }
+
+        // ================================================== scheduled messages
+
+        /// <summary>
+        /// Saves a message for later instead of sending it now. Everything the send
+        /// path checks is checked here as well - privacy, blocks, the mute, the
+        /// length - because a message that may not be sent now may not be sent at
+        /// 21:00 either. Only the clock differs: the row waits in scheduled.json and
+        /// the dispatcher hands it to the same code later.
+        /// </summary>
+        private void HandleMessageSchedule(ApiCtx ctx)
+        {
+            long to = BodyLong(ctx, "to", 0);
+            User target = RequireUser(to);
+            if (!CanMessageUser(ctx.User, target)) throw new ApiException(403, "cannot-message", "You cannot message this user");
+            if (ctx.User.MutedUntil != DateTime.MinValue && ctx.User.MutedUntil > DateTime.UtcNow)
+                throw new ApiException(403, "muted", string.IsNullOrEmpty(ctx.User.MuteReason)
+                    ? "You are muted in chat until " + Util.Iso(ctx.User.MutedUntil)
+                    : "You are muted in chat: " + ctx.User.MuteReason);
+
+            string text = Util.CleanText(BodyStr(ctx, "body", ""), _cfg.MaxMessageLength);
+            if (text.Length == 0) throw new ApiException(400, "empty", "Write something first");
+
+            DateTime sendAt = Util.ParseIso(BodyStr(ctx, "sendAt", ""), DateTime.MinValue);
+            if (sendAt == DateTime.MinValue)
+                throw new ApiException(400, "bad-time", "Pick a date and time for this message");
+            DateTime now = DateTime.UtcNow;
+            if (sendAt <= now)
+                throw new ApiException(400, "schedule-past", "That time has already passed");
+            if (sendAt > now.AddDays(_cfg.ScheduleMaxDays))
+                throw new ApiException(400, "schedule-far", "You can schedule up to " + _cfg.ScheduleMaxDays + " days ahead");
+
+            long replyTo = BodyLong(ctx, "replyTo", 0);
+            if (replyTo > 0)
+            {
+                Message quoted = _store.FindMessage(replyTo);
+                if (quoted == null || (quoted.From != ctx.User.Id && quoted.To != ctx.User.Id))
+                    throw new ApiException(400, "bad-reply", "The quoted message is not part of this conversation");
+            }
+
+            // The pending cap is the only rate limit here. A waiting row costs
+            // nothing until it fires and cancelling is free, so a per-minute window
+            // would only stop somebody from filling their own cap.
+            if (_store.CountScheduledMessages(ctx.User.Id) >= _cfg.ScheduleMaxPerUser)
+                throw new ApiException(400, "schedule-full",
+                    "You already have " + _cfg.ScheduleMaxPerUser + " messages waiting; send or cancel one first");
+
+            ScheduledMessage s = _store.ScheduleMessage(ctx.User.Id, target.Id, text, replyTo, sendAt);
+            Log.Debug("MSG", "@" + ctx.User.Username + " scheduled message #" + s.Id + " for " + Util.Iso(sendAt));
+
+            JsonBuilder b = new JsonBuilder(512);
+            b.BeginObject();
+            b.Name("message").Raw(ScheduledView(s));
+            SendOk(ctx, b);
+        }
+
+        /// <summary>The caller's own waiting messages, soonest first, with the recipient.</summary>
+        private void HandleScheduledList(ApiCtx ctx)
+        {
+            List<ScheduledMessage> list = _store.ScheduledMessagesFor(ctx.User.Id);
+            JsonBuilder b = new JsonBuilder(1024);
+            b.BeginObject();
+            b.Name("scheduled").BeginArray();
+            for (int i = 0; i < list.Count; i++) b.Raw(ScheduledView(list[i]));
+            b.EndArray();
+            b.Prop("max", _cfg.ScheduleMaxPerUser);
+            b.Prop("maxDays", _cfg.ScheduleMaxDays);
+            SendOk(ctx, b);
+        }
+
+        private void HandleScheduledCancel(ApiCtx ctx)
+        {
+            long id = BodyLong(ctx, "id", 0);
+            if (!_store.CancelScheduledMessage(id, ctx.User.Id))
+                throw new ApiException(404, "no-schedule", "That scheduled message is not yours");
+            JsonBuilder b = new JsonBuilder(64);
+            b.BeginObject();
+            b.Prop("ok", true);
+            b.Prop("id", id);
+            SendOk(ctx, b);
+        }
+
+        /// <summary>"Send it now" from the waiting list: the same delivery, just early.</summary>
+        private void HandleScheduledNow(ApiCtx ctx)
+        {
+            long id = BodyLong(ctx, "id", 0);
+            ScheduledMessage found = null;
+            List<ScheduledMessage> mine = _store.ScheduledMessagesFor(ctx.User.Id);
+            for (int i = 0; i < mine.Count; i++) if (mine[i].Id == id) found = mine[i];
+            if (found == null) throw new ApiException(404, "no-schedule", "That scheduled message is not yours");
+
+            Message m = DeliverScheduled(found);
+            if (m == null) throw new ApiException(403, "cannot-send", "That message can no longer be sent");
+            JsonBuilder b = new JsonBuilder(512);
+            b.BeginObject();
+            b.Name("message").Raw(MessageView(m, ctx.User));
+            SendOk(ctx, b);
+        }
+
+        /// <summary>
+        /// Turns one waiting row into a real message. Returns null when it cannot be
+        /// delivered any more; a permanent refusal drops the row and tells the
+        /// sender, because a scheduled message that silently never arrives is worse
+        /// than an error at the moment it was written.
+        /// </summary>
+        private Message DeliverScheduled(ScheduledMessage s)
+        {
+            User from = _store.FindUser(s.From);
+            User to = _store.FindUser(s.To);
+            string why = "";
+            if (from == null || from.Deleted) why = "the sender no longer exists";
+            else if (to == null || to.Deleted || to.Banned) why = "the recipient is gone";
+            else if (!CanMessageUser(from, to)) why = "you can no longer message @" + to.Username;
+            else if (from.MutedUntil != DateTime.MinValue && from.MutedUntil > DateTime.UtcNow) why = "you are muted in chat";
+
+            if (why.Length > 0)
+            {
+                _store.RemoveScheduledMessage(s.Id);
+                if (from != null && !from.Deleted)
+                    _store.Notify(from.Id, 0, "system", "A message you scheduled was not sent: " + why, "#/im/" + s.To);
+                Log.Warn("MSG", "scheduled message #" + s.Id + " dropped: " + why);
+                return null;
+            }
+
+            Message m;
+            try
+            {
+                // the row and the message change in one lock, so a "send now" that
+                // lands on the same second as this tick cannot deliver it twice
+                m = _store.DeliverScheduledMessage(s.Id);
+            }
+            catch (Exception ex)
+            {
+                // a read-only store is the one case where the row has to survive: the
+                // disk gets fixed and the message still goes out afterwards, late
+                Log.Debug("MSG", "scheduled message #" + s.Id + " waits: " + ex.Message);
+                return null;
+            }
+            if (m == null) return null;   // already sent or cancelled by now
+
+            from.LastMessageAt = DateTime.UtcNow;
+            _store.MarkUserDirty(from);
+            _stats.OnMessage();
+            NotifyMessageOnce(to.Id, from.Id, m.Id);
+            GrantBadges(from);
+            Log.Info("MSG", "scheduled message #" + s.Id + " delivered to @" + to.Username);
+            return m;
+        }
+
+        /// <summary>
+        /// Sends everything whose hour has come, through the same path as a message
+        /// typed by hand: the recipient gets the notification, the unread counter and
+        /// the long-poll wake-up. Wired into the supervisor loop, so a message
+        /// scheduled for 21:00 goes out at 21:00 with nobody looking, and anything
+        /// that came due while the server was down goes out on the first pass.
+        /// </summary>
+        public void DispatchScheduledMessages()
+        {
+            List<ScheduledMessage> due = _store.DueScheduledMessages();
+            for (int i = 0; i < due.Count; i++)
+            {
+                try { DeliverScheduled(due[i]); }
+                catch (Exception ex) { Log.Error("MSG", "scheduled dispatch: " + ex.Message); }
+            }
         }
 
         private void HandleMessageRead(ApiCtx ctx)

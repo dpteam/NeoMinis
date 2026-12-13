@@ -79,7 +79,8 @@ if (Test-Path $example) {
     (Get-Content $example -Raw) -replace 'requireCaptcha=true', 'requireCaptcha=false' `
         -replace '(?m)^guestMode=false', 'guestMode=true' `
         -replace '(?m)^accountsPerIp=\d+', 'accountsPerIp=0' `
-        -replace '(?m)^registrationsPerHour=\d+', 'registrationsPerHour=500' |
+        -replace '(?m)^registrationsPerHour=\d+', 'registrationsPerHour=500' `
+        -replace '(?m)^scheduleTickSec=\d+', 'scheduleTickSec=1' |
         Set-Content -Path $cfgPath -Encoding UTF8
 } else {
     Remove-Item -Path $cfgPath -ErrorAction SilentlyContinue

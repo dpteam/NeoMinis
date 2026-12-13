@@ -420,6 +420,10 @@
     state.im.replyTo = 0;
     state.im.image = '';
     state.im.typingSent = 0;
+    // messages waiting for their hour in this conversation, so the strip above
+    // the composer can be painted before the first fetch comes back
+    state.im.scheduled = [];
+    state.im.schedFresh = 0;
     main.innerHTML = '<div class="card"><div class="card-b center" style="padding:26px">' + UI.spinner() + '</div></div>';
     Api.request('GET', '/api/messages/threads', null, function (err, data) {
       if (err) { main.innerHTML = '<div class="alert err">' + UI.esc(Api.errorText(err)) + '</div>'; return; }
@@ -497,13 +501,31 @@
       '<span class="rec-hint">' + T('messages.recording') + '</span>' +
       '<button type="button" class="btn btn-sm btn-danger" id="chat-rec-stop">' + UI.icon('stop') + ' ' + T('messages.stop') + '</button>' +
       '<button type="button" class="icon-btn" id="chat-rec-cancel">' + UI.icon('xmark') + '</button></div>' +
+      // what this conversation has waiting for its hour, right above the row
+      '<div class="chat-sched hidden" id="chat-sched"></div>' +
+      // the "when" panel: a strip in the flow, not a floating menu, so it can
+      // never cover the message being answered
+      '<div class="chat-when hidden" id="chat-when">' +
+      '<div class="chat-when-row">' + UI.icon('clock') +
+      '<label for="chat-when-at">' + T('messages.scheduleFor') + '</label>' +
+      '<input type="datetime-local" id="chat-when-at" autocomplete="off">' +
+      '<button type="button" class="btn btn-sm btn-primary" id="chat-when-ok">' + T('messages.scheduleAction') + '</button>' +
+      '<button type="button" class="icon-btn" id="chat-when-x" title="' + UI.attr(T('common.cancel')) + '">' + UI.icon('xmark') + '</button>' +
+      '</div>' +
+      '<div class="chat-when-hint" id="chat-when-hint"></div>' +
+      '</div>' +
       '<div class="chat-row">' +
       '<button type="button" class="chat-btn" id="chat-attach-btn" title="' + UI.attr(T('messages.attachMenu')) + '" aria-haspopup="true" aria-expanded="false">' + UI.icon('paperclip') + '</button>' +
       '<input type="file" id="chat-file" class="hidden" accept="image/png,image/jpeg,image/gif,image/webp,video/mp4,video/webm,video/quicktime" multiple>' +
       '<input type="file" id="chat-doc" class="hidden">' +
       '<button type="button" class="chat-btn" id="chat-emoji-btn" title="' + UI.attr(T('messages.emoji')) + '">' + UI.icon('face-smile') + '</button>' +
       '<textarea id="chat-text" rows="1" maxlength="' + (state.site.maxMessageLength || 4000) + '" placeholder="' + UI.attr(T('messages.placeholder')) + '"></textarea>' +
+      // the clock sits on the shoulder of the send button (see the CSS): the row
+      // has to stay three controls wide, which is what makes it fit a phone
+      '<span class="chat-send-slot">' +
+      '<button type="button" class="chat-clock" id="chat-clock" title="' + UI.attr(T('messages.schedule')) + '">' + UI.icon('clock') + '</button>' +
       '<button class="chat-send" type="submit" id="chat-send" title="' + UI.attr(T('common.send')) + '">' + UI.icon('paper-plane') + '</button>' +
+      '</span>' +
       '</div>' +
       '<div class="attach-menu hidden" id="chat-attach-menu">' +
       '<button type="button" class="attach-item" id="chat-file-btn">' + UI.icon('image') + ' <span>' + T('messages.attachPhoto') + '</span></button>' +
@@ -614,6 +636,10 @@
       state.im.oldest = messages.length ? messages[0].id : 0;
       state.im.rev = data.rev || 0;
       state.im.other = other;
+      // the strip above the composer comes with the conversation, so it is never
+      // one poll behind
+      state.im.scheduled = data.scheduled || [];
+      state.im.schedFresh = 0;
 
       // clicking a pinned row jumps to that message
       var pinRows = chat.querySelectorAll('.chat-pin-row');
@@ -1062,6 +1088,195 @@
     }
     document.getElementById('chat-reply-x').addEventListener('click', clearReply);
 
+    // ------------------------------------------------ scheduled messages
+    // "Send this at 21:00 instead of now". The row is written to the server as
+    // soon as it is confirmed; the dispatcher there sends it through the normal
+    // path when the hour comes, so the other end sees an ordinary message. Text
+    // only: a picture would need its file kept alive until then, and that is a
+    // different feature with a different set of leaks.
+    var schedStrip = document.getElementById('chat-sched');
+    var whenPanel = document.getElementById('chat-when');
+    var whenInput = document.getElementById('chat-when-at');
+    var whenOk = document.getElementById('chat-when-ok');
+    var whenX = document.getElementById('chat-when-x');
+    var whenHint = document.getElementById('chat-when-hint');
+    var clockBtn = document.getElementById('chat-clock');
+    if (whenHint) whenHint.textContent = T('messages.scheduleHint', (state.site && state.site.scheduleMaxDays) || 30);
+
+    function pad2(n) { return n < 10 ? '0' + n : String(n); }
+
+    /// "21:00" today, "14.12 09:30" on another day: the strip is one line.
+    function whenLabel(iso) {
+      var d = new Date(iso);
+      if (isNaN(d.getTime())) return '';
+      var now = new Date();
+      var same = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() &&
+        d.getDate() === now.getDate();
+      var hm = pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+      return same ? hm : pad2(d.getDate()) + '.' + pad2(d.getMonth() + 1) + ' ' + hm;
+    }
+
+    function whenInputValue(d) {
+      return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) +
+        'T' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+    }
+
+    /// An hour from now, on the next five minutes: "later" usually means an hour,
+    /// and a round minute is easier to confirm than 21:37.
+    function defaultWhen() {
+      var d = new Date(Date.now() + 3600 * 1000);
+      d.setSeconds(0, 0);
+      d.setMinutes(Math.ceil(d.getMinutes() / 5) * 5);
+      return d;
+    }
+
+    function sortScheduled() {
+      var list = (state.im.scheduled || []).slice();
+      list.sort(function (a, b) { return String(a.sendAt) < String(b.sendAt) ? -1 : 1; });
+      state.im.scheduled = list;
+    }
+
+    function renderScheduled() {
+      if (!schedStrip) return;
+      var list = state.im.scheduled || [];
+      if (!list.length) {
+        schedStrip.className = 'chat-sched hidden';
+        schedStrip.innerHTML = '';
+        return;
+      }
+      // The strip lives above the composer, so it may not grow into the message
+      // list: three rows and a counter is as much as fits without pushing the
+      // conversation around.
+      var shown = list.length > 3 ? 3 : list.length;
+      var html = '';
+      for (var i = 0; i < shown; i++) {
+        var s = list[i];
+        var text = String(s.body || '').replace(/\s+/g, ' ').slice(0, 80);
+        html += '<div class="chat-sched-row' + (s.id === state.im.schedFresh ? ' fresh' : '') +
+          '" data-id="' + s.id + '">' + UI.icon('clock') +
+          '<b>' + UI.esc(T('messages.scheduledFor', whenLabel(s.sendAt))) + '</b>' +
+          '<span>' + UI.esc(text) + '</span>' +
+          '<button type="button" class="icon-btn chat-sched-now" data-id="' + s.id + '" title="' +
+          UI.attr(T('messages.scheduleNow')) + '">' + UI.icon('paper-plane') + '</button>' +
+          '<button type="button" class="icon-btn chat-sched-x" data-id="' + s.id + '" title="' +
+          UI.attr(T('messages.scheduleCancel')) + '">' + UI.icon('xmark') + '</button></div>';
+      }
+      if (list.length > shown) {
+        html += '<div class="chat-sched-more">' + UI.esc(T('messages.scheduleMore', list.length - shown)) + '</div>';
+      }
+      schedStrip.className = 'chat-sched';
+      schedStrip.innerHTML = html;
+      var xs = schedStrip.querySelectorAll('.chat-sched-x');
+      for (var k = 0; k < xs.length; k++) xs[k].addEventListener('click', function () {
+        cancelScheduled(Number(this.getAttribute('data-id')));
+      });
+      var nows = schedStrip.querySelectorAll('.chat-sched-now');
+      for (var n = 0; n < nows.length; n++) nows[n].addEventListener('click', function () {
+        sendScheduledNow(Number(this.getAttribute('data-id')));
+      });
+    }
+
+    function forgetScheduled(id) {
+      var list = state.im.scheduled || [];
+      var keep = [];
+      for (var i = 0; i < list.length; i++) if (list[i].id !== id) keep.push(list[i]);
+      state.im.scheduled = keep;
+      if (state.im.schedFresh === id) state.im.schedFresh = 0;
+      renderScheduled();
+    }
+
+    function cancelScheduled(id) {
+      Api.request('POST', '/api/messages/schedule/cancel', { id: id }, function (err) {
+        if (err) { UI.toast(Api.errorText(err), 'err'); return; }
+        // cancelling is not deleting: the text goes back into an empty composer,
+        // because that is where the person left it
+        var list = state.im.scheduled || [];
+        for (var i = 0; i < list.length; i++) {
+          if (list[i].id !== id) continue;
+          if (ta && !ta.value.trim()) {
+            ta.value = list[i].body || '';
+            autoGrow(ta);
+            setDraft(withId, ta.value);
+          }
+          break;
+        }
+        forgetScheduled(id);
+        UI.toast(T('messages.scheduleCancelled'), 'info');
+      });
+    }
+
+    function sendScheduledNow(id) {
+      Api.request('POST', '/api/messages/schedule/now', { id: id }, function (err, data) {
+        if (err) { UI.toast(Api.errorText(err), 'err'); return; }
+        forgetScheduled(id);
+        appendMessages([data.message], other, true);
+        SoundFX.play('message');
+        refreshThreads();
+      });
+    }
+
+    function toggleWhen(show) {
+      if (!whenPanel) return;
+      var open = whenPanel.className.indexOf('hidden') < 0;
+      if (show === undefined) show = !open;
+      if (!show) {
+        whenPanel.className = 'chat-when hidden';
+        if (clockBtn) clockBtn.className = 'chat-clock';
+        return;
+      }
+      whenInput.value = whenInputValue(defaultWhen());
+      whenPanel.className = 'chat-when';
+      if (clockBtn) clockBtn.className = 'chat-clock on';
+      closeAttachMenu();
+      emojiPop.className = 'emoji-pop hidden';
+      try { whenInput.focus(); } catch (e) { }
+    }
+
+    function scheduleDraft() {
+      var text = ta ? ta.value.trim() : '';
+      if (!text) { UI.toast(T('messages.scheduleEmpty'), 'err'); if (ta) ta.focus(); return; }
+      // a waiting row is text and a quote; anything attached would silently stay
+      // behind, and a message that arrives without the photo is worse than a no
+      if ((state.im.album && state.im.album.length) || state.im.voice || state.im.file || state.im.clip) {
+        UI.toast(T('messages.scheduleTextOnly'), 'err');
+        return;
+      }
+      var when = new Date(whenInput.value);
+      if (!whenInput.value || isNaN(when.getTime())) { UI.toast(T('messages.scheduleBadTime'), 'err'); return; }
+      if (whenOk) whenOk.disabled = true;
+      Api.request('POST', '/api/messages/schedule',
+        { to: withId, body: text, sendAt: when.toISOString(), replyTo: state.im.replyTo || 0 },
+        function (err, data) {
+          if (whenOk) whenOk.disabled = false;
+          if (err) { UI.toast(Api.errorText(err), 'err'); return; }
+          ta.value = '';
+          autoGrow(ta);
+          setDraft(withId, '');
+          clearReply();
+          toggleWhen(false);
+          var row = data && data.message;
+          if (!row) return;
+          state.im.scheduled = (state.im.scheduled || []).concat([row]);
+          sortScheduled();
+          state.im.schedFresh = row.id;
+          renderScheduled();
+          UI.toast(T('messages.scheduleDone', whenLabel(row.sendAt)), 'ok');
+          SoundFX.play('success');
+        });
+    }
+
+    if (clockBtn) clockBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      toggleWhen();
+    });
+    if (whenOk) whenOk.addEventListener('click', scheduleDraft);
+    if (whenX) whenX.addEventListener('click', function () { toggleWhen(false); });
+    if (whenInput) whenInput.addEventListener('keydown', function (e) {
+      var key = e.keyCode || e.which;
+      if (key === 13) { e.preventDefault(); scheduleDraft(); }
+    });
+    renderScheduled();
+
     // typing + enter to send
     ta.addEventListener('input', function () {
       autoGrow(ta);
@@ -1248,6 +1463,8 @@
         clearVoice();
         clearDoc();
         clearReply();
+        // a sent message makes the "when" panel stale, so it closes with it
+        toggleWhen(false);
         appendMessages([data.message], other, true);
         SoundFX.play('message');
         refreshThreads();
@@ -5119,6 +5336,12 @@
         field('cfg-stickerkb', T('admin.maxStickerKB'), ui.maxStickerKB, 'number', ' min="16" max="4096"') +
         '</div>' +
         '<div class="hint" style="margin:-4px 0 8px">' + T('admin.stickersHint') + '</div>' +
+        '<div class="inline-fields">' +
+        field('cfg-schedmax', T('admin.scheduleMaxPerUser'), ui.scheduleMaxPerUser, 'number', ' min="1" max="200"') +
+        field('cfg-scheddays', T('admin.scheduleMaxDays'), ui.scheduleMaxDays, 'number', ' min="1" max="365"') +
+        field('cfg-schedtick', T('admin.scheduleTickSec'), ui.scheduleTickSec, 'number', ' min="1" max="600"') +
+        '</div>' +
+        '<div class="hint" style="margin:-4px 0 8px">' + T('admin.scheduleHint') + '</div>' +
         select('cfg-skin', T('admin.skin'), (function () {
           var list = UI.skinList(), opts = [];
           for (var q = 0; q < list.length; q++) opts.push([list[q], T('skin.' + list[q])]);
@@ -5286,6 +5509,9 @@
             stickerPacksPerUser: Number(App.val('cfg-stickerpacks')),
             stickersPerPack: Number(App.val('cfg-stickersperpack')),
             maxStickerKB: Number(App.val('cfg-stickerkb')),
+            scheduleMaxPerUser: Number(App.val('cfg-schedmax')),
+            scheduleMaxDays: Number(App.val('cfg-scheddays')),
+            scheduleTickSec: Number(App.val('cfg-schedtick')),
             skin: App.val('cfg-skin'),
             skinLocked: document.getElementById('cfg-skinlock').checked,
             skinSchedule: App.val('cfg-skinschedule'),

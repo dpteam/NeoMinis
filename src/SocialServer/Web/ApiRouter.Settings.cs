@@ -140,6 +140,9 @@ namespace Social.Web
                 .Prop("stickerPacksPerUser", _cfg.StickerPacksPerUser)
                 .Prop("stickersPerPack", _cfg.StickersPerPack)
                 .Prop("maxStickerKB", _cfg.MaxStickerKB)
+                .Prop("scheduleMaxPerUser", _cfg.ScheduleMaxPerUser)
+                .Prop("scheduleMaxDays", _cfg.ScheduleMaxDays)
+                .Prop("scheduleTickSec", _cfg.ScheduleTickSec)
                 .Prop("skin", _cfg.Skin)
                 .Prop("skinLocked", _cfg.SkinLocked)
                 .Prop("skinSchedule", _cfg.SkinSchedule)
@@ -589,6 +592,30 @@ namespace Social.Web
                     if (v > 4096) v = 4096;
                     _cfg.MaxStickerKB = v;
                     _cfg.SetIniValue("ui", "maxStickerKB", v.ToString(CultureInfo.InvariantCulture));
+                }
+                if (ui.ContainsKey("scheduleMaxPerUser"))
+                {
+                    int v = Json.GetInt(ui, "scheduleMaxPerUser", _cfg.ScheduleMaxPerUser);
+                    if (v < 1) v = 1;
+                    if (v > 200) v = 200;
+                    _cfg.ScheduleMaxPerUser = v;
+                    _cfg.SetIniValue("ui", "scheduleMaxPerUser", v.ToString(CultureInfo.InvariantCulture));
+                }
+                if (ui.ContainsKey("scheduleMaxDays"))
+                {
+                    int v = Json.GetInt(ui, "scheduleMaxDays", _cfg.ScheduleMaxDays);
+                    if (v < 1) v = 1;
+                    if (v > 365) v = 365;
+                    _cfg.ScheduleMaxDays = v;
+                    _cfg.SetIniValue("ui", "scheduleMaxDays", v.ToString(CultureInfo.InvariantCulture));
+                }
+                if (ui.ContainsKey("scheduleTickSec"))
+                {
+                    int v = Json.GetInt(ui, "scheduleTickSec", _cfg.ScheduleTickSec);
+                    if (v < 1) v = 1;
+                    if (v > 600) v = 600;
+                    _cfg.ScheduleTickSec = v;
+                    _cfg.SetIniValue("ui", "scheduleTickSec", v.ToString(CultureInfo.InvariantCulture));
                 }
                 if (ui.ContainsKey("skin"))
                 {

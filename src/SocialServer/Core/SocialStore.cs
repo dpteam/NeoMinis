@@ -49,13 +49,14 @@ namespace Social.Core
         private readonly List<StickerPackRec> _stickerPacks = new List<StickerPackRec>();
         private readonly List<StickerRec> _stickers = new List<StickerRec>();
         private readonly List<PostEdit> _postEdits = new List<PostEdit>();
+        private readonly List<ScheduledMessage> _scheduled = new List<ScheduledMessage>();
         private Meta _meta = new Meta();
 
         private readonly Dictionary<long, User> _userById = new Dictionary<long, User>();
         private readonly Dictionary<string, User> _userByName = new Dictionary<string, User>(StringComparer.OrdinalIgnoreCase);
 
         private bool _dirtyUsers, _dirtyPosts, _dirtyComments, _dirtyFriends, _dirtyMessages;
-        private bool _dirtyNotifications, _dirtyGroups, _dirtyReports, _dirtyBookmarks, _dirtyMeta, _dirtyDrafts, _dirtyMedia, _dirtyPlaylists, _dirtyFeedback, _dirtyCalls, _dirtyGifts, _dirtyAlbums, _dirtyStories, _dirtyChannels, _dirtyApps, _dirtyAppGrants, _dirtyAppData, _dirtyAppScores, _dirtyPush, _dirtyStickerPacks, _dirtyStickers, _dirtyPostEdits;
+        private bool _dirtyNotifications, _dirtyGroups, _dirtyReports, _dirtyBookmarks, _dirtyMeta, _dirtyDrafts, _dirtyMedia, _dirtyPlaylists, _dirtyFeedback, _dirtyCalls, _dirtyGifts, _dirtyAlbums, _dirtyStories, _dirtyChannels, _dirtyApps, _dirtyAppGrants, _dirtyAppData, _dirtyAppScores, _dirtyPush, _dirtyStickerPacks, _dirtyStickers, _dirtyPostEdits, _dirtyScheduled;
         private bool _readOnly;
         private string _saveError = "";
         private DateTime _lastSave = DateTime.MinValue;
@@ -99,7 +100,7 @@ namespace Social.Core
                    _dirtyDrafts || _dirtyMedia || _dirtyPlaylists || _dirtyFeedback || _dirtyCalls ||
                    _dirtyGifts || _dirtyAlbums || _dirtyStories || _dirtyChannels || _dirtyApps ||
                    _dirtyAppGrants || _dirtyAppData || _dirtyAppScores || _dirtyPush ||
-                   _dirtyStickerPacks || _dirtyStickers || _dirtyPostEdits;
+                   _dirtyStickerPacks || _dirtyStickers || _dirtyPostEdits || _dirtyScheduled;
         }
 
         // ============================================================== load
@@ -180,6 +181,8 @@ namespace Social.Core
                 _stickers.AddRange(LoadTable("stickers.json", StickerFromDict));
                 _postEdits.Clear();
                 _postEdits.AddRange(LoadTable("postedits.json", PostEditFromDict));
+                _scheduled.Clear();
+                _scheduled.AddRange(LoadTable("scheduled.json", ScheduledMessageFromDict));
 
                 // sort newest first, keeping the hot queries cheap
                 _posts.Sort(delegate(Post a, Post b) { return b.Id.CompareTo(a.Id); });
@@ -195,6 +198,7 @@ namespace Social.Core
                 _dirtyPush = false;
                 _dirtyStickerPacks = _dirtyStickers = false;
                 _dirtyPostEdits = false;
+                _dirtyScheduled = false;
 
                 Log.Info("DATA", "loaded users=" + _users.Count + " posts=" + _posts.Count +
                                   " comments=" + _comments.Count + " friends=" + _friends.Count +
@@ -304,6 +308,9 @@ namespace Social.Core
             long maxEdit = 0;
             for (int i = 0; i < _postEdits.Count; i++) if (_postEdits[i].Id > maxEdit) maxEdit = _postEdits[i].Id;
             if (_meta.NextPostEditId <= maxEdit) _meta.NextPostEditId = maxEdit + 1;
+            long maxScheduled = 0;
+            for (int i = 0; i < _scheduled.Count; i++) if (_scheduled[i].Id > maxScheduled) maxScheduled = _scheduled[i].Id;
+            if (_meta.NextScheduledMessageId <= maxScheduled) _meta.NextScheduledMessageId = maxScheduled + 1;
         }
 
         private string ReadJson(string path)
@@ -423,6 +430,7 @@ namespace Social.Core
                     if (force || _dirtyStickerPacks) WriteTable("stickerpacks.json", StickerPacksToArray());
                     if (force || _dirtyStickers) WriteTable("stickers.json", StickersToArray());
                     if (force || _dirtyPostEdits) WriteTable("postedits.json", PostEditsToArray());
+                    if (force || _dirtyScheduled) WriteTable("scheduled.json", ScheduledMessagesToArray());
 
                     _dirtyUsers = _dirtyPosts = _dirtyComments = _dirtyFriends = _dirtyMessages = false;
                     _dirtyNotifications = _dirtyGroups = _dirtyReports = _dirtyMeta = _dirtyDrafts = _dirtyMedia = _dirtyPlaylists = _dirtyFeedback = _dirtyCalls = _dirtyGifts = _dirtyAlbums = _dirtyStories = _dirtyChannels = false;
@@ -430,6 +438,7 @@ namespace Social.Core
                     _dirtyPush = false;
                     _dirtyStickerPacks = _dirtyStickers = false;
                     _dirtyPostEdits = false;
+                    _dirtyScheduled = false;
                     _lastSave = DateTime.UtcNow;
                     _saveError = "";
                     if (_readOnly)
@@ -3897,6 +3906,7 @@ namespace Social.Core
         private void MarkStickerPacks() { _dirtyStickerPacks = true; }
         private void MarkStickers() { _dirtyStickers = true; }
         private void MarkPostEdits() { _dirtyPostEdits = true; }
+        private void MarkScheduled() { _dirtyScheduled = true; _dirtyMeta = true; }
 
         private List<object> PostEditsToArray()
         {
@@ -4827,6 +4837,150 @@ namespace Social.Core
             return published;
         }
 
+        // --------------------------------------------- scheduled messages
+        // Same idea as the posts above, but for one message: the row lives in
+        // scheduled.json until its hour, then the dispatcher hands it to the
+        // normal send path. Nothing is pre-reserved and nothing is queued twice:
+        // the row is removed only once the message really exists.
+
+        /// <summary>
+        /// Saves a message for later. Privacy, the time window and the per-person
+        /// cap were checked by the caller; this only owns the row and the id.
+        /// </summary>
+        public ScheduledMessage ScheduleMessage(long from, long to, string body, long replyTo, DateTime sendAt)
+        {
+            lock (_sync)
+            {
+                EnsureWritable();
+                ScheduledMessage s = new ScheduledMessage();
+                s.Id = _meta.NextScheduledMessageId++;
+                s.From = from;
+                s.To = to;
+                s.Body = body ?? "";
+                s.ReplyTo = replyTo;
+                s.Created = DateTime.UtcNow;
+                s.SendAt = sendAt;
+                _scheduled.Add(s);
+                MarkScheduled();
+                return s;
+            }
+        }
+
+        /// <summary>Everything the user has waiting, soonest first.</summary>
+        public List<ScheduledMessage> ScheduledMessagesFor(long userId)
+        {
+            return ScheduledMessagesFor(userId, 0);
+        }
+
+        /// <summary>
+        /// What the user has waiting, optionally narrowed to one conversation.
+        /// Soonest first, because that is the one that will go out next.
+        /// </summary>
+        public List<ScheduledMessage> ScheduledMessagesFor(long userId, long other)
+        {
+            List<ScheduledMessage> list = new List<ScheduledMessage>();
+            lock (_sync)
+            {
+                for (int i = 0; i < _scheduled.Count; i++)
+                {
+                    ScheduledMessage s = _scheduled[i];
+                    if (s.From != userId) continue;
+                    if (other > 0 && s.To != other) continue;
+                    list.Add(s);
+                }
+            }
+            list.Sort(delegate(ScheduledMessage a, ScheduledMessage b) { return a.SendAt.CompareTo(b.SendAt); });
+            return list;
+        }
+
+        public int CountScheduledMessages(long userId)
+        {
+            lock (_sync)
+            {
+                int n = 0;
+                for (int i = 0; i < _scheduled.Count; i++) if (_scheduled[i].From == userId) n++;
+                return n;
+            }
+        }
+
+        /// <summary>
+        /// Cancels a waiting message. Only its sender may do that; anyone else gets
+        /// the same "not found" as a bogus id, so the table leaks no ids.
+        /// </summary>
+        public bool CancelScheduledMessage(long id, long userId)
+        {
+            lock (_sync)
+            {
+                for (int i = 0; i < _scheduled.Count; i++)
+                {
+                    if (_scheduled[i].Id != id) continue;
+                    if (_scheduled[i].From != userId) return false;
+                    _scheduled.RemoveAt(i);
+                    MarkScheduled();
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        /// <summary>Drops a row without the ownership check; used after delivery.</summary>
+        public bool RemoveScheduledMessage(long id)
+        {
+            lock (_sync)
+            {
+                for (int i = 0; i < _scheduled.Count; i++)
+                {
+                    if (_scheduled[i].Id != id) continue;
+                    _scheduled.RemoveAt(i);
+                    MarkScheduled();
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Turns one waiting row into a real message and drops the row in the same
+        /// lock. Both halves have to happen together: the dispatcher and a "send now"
+        /// can land on the same second, and doing it in two steps would deliver the
+        /// text twice. Returns null when the row is already gone.
+        /// </summary>
+        public Message DeliverScheduledMessage(long id)
+        {
+            lock (_sync)
+            {
+                int index = -1;
+                for (int i = 0; i < _scheduled.Count; i++)
+                    if (_scheduled[i].Id == id) { index = i; break; }
+                if (index < 0) return null;
+
+                ScheduledMessage s = _scheduled[index];
+                // a read-only store throws here, and the row stays for the next try
+                Message m = CreateMessage(s.From, s.To, s.Body, "", "", "", 0, s.ReplyTo, 0, "", "", 0, "", "");
+                _scheduled.RemoveAt(index);
+                MarkScheduled();
+                return m;
+            }
+        }
+
+        /// <summary>
+        /// Rows whose hour has come, oldest first: a backlog built up while the
+        /// server was down goes out in the order it was written, not in the order
+        /// the tick happens to walk the list.
+        /// </summary>
+        public List<ScheduledMessage> DueScheduledMessages()
+        {
+            List<ScheduledMessage> list = new List<ScheduledMessage>();
+            DateTime now = DateTime.UtcNow;
+            lock (_sync)
+            {
+                for (int i = 0; i < _scheduled.Count; i++)
+                    if (_scheduled[i].SendAt <= now) list.Add(_scheduled[i]);
+            }
+            list.Sort(delegate(ScheduledMessage a, ScheduledMessage b) { return a.SendAt.CompareTo(b.SendAt); });
+            return list;
+        }
+
         // ============================================================ reports
 
         public Report CreateReport(string type, long target, long reporter, string reason)
@@ -5637,6 +5791,11 @@ namespace Social.Core
                 for (int m = _messages.Count - 1; m >= 0; m--)
                     if (_messages[m].From == userId || _messages[m].To == userId) _messages.RemoveAt(m);
 
+                // ... and the ones that were still waiting for their hour: nobody
+                // wants a deleted account posting tomorrow
+                for (int s = _scheduled.Count - 1; s >= 0; s--)
+                    if (_scheduled[s].From == userId || _scheduled[s].To == userId) _scheduled.RemoveAt(s);
+
                 // notifications for and about the user
                 for (int n = _notifications.Count - 1; n >= 0; n--)
                     if (_notifications[n].User == userId || _notifications[n].Actor == userId) _notifications.RemoveAt(n);
@@ -5684,6 +5843,7 @@ namespace Social.Core
                 MarkPosts();
                 MarkComments();
                 MarkMessages();
+                MarkScheduled();
                 MarkNotifications();
                 MarkFriends();
                 MarkBookmarks();
@@ -6067,6 +6227,7 @@ namespace Social.Core
             d["nextStickerPackId"] = m.NextStickerPackId;
             d["nextStickerId"] = m.NextStickerId;
             d["nextPostEditId"] = m.NextPostEditId;
+            d["nextScheduledMessageId"] = m.NextScheduledMessageId;
             d["totalRegistrations"] = m.TotalRegistrations;
             d["lastBackup"] = m.LastBackup;
             d["installId"] = m.InstallId;
@@ -6360,6 +6521,36 @@ namespace Social.Core
             m.PinnedAt = Json.GetDate(d, "pinnedAt", DateTime.MinValue);
             m.PinnedBy = Json.GetLong(d, "pinnedBy", 0);
             return m;
+        }
+
+        private List<object> ScheduledMessagesToArray()
+        {
+            List<object> list = new List<object>(_scheduled.Count);
+            for (int i = 0; i < _scheduled.Count; i++)
+            {
+                ScheduledMessage s = _scheduled[i];
+                Dictionary<string, object> d = new Dictionary<string, object>();
+                d["id"] = s.Id; d["from"] = s.From; d["to"] = s.To; d["body"] = s.Body;
+                d["replyTo"] = s.ReplyTo; d["created"] = s.Created; d["sendAt"] = s.SendAt;
+                list.Add(d);
+            }
+            return list;
+        }
+
+        private static ScheduledMessage ScheduledMessageFromDict(Dictionary<string, object> d)
+        {
+            ScheduledMessage s = new ScheduledMessage();
+            s.Id = Json.GetLong(d, "id", 0);
+            s.From = Json.GetLong(d, "from", 0);
+            s.To = Json.GetLong(d, "to", 0);
+            s.Body = Json.GetString(d, "body", "");
+            s.ReplyTo = Json.GetLong(d, "replyTo", 0);
+            s.Created = Json.GetDate(d, "created", DateTime.UtcNow);
+            // a row without a time can never come due; treat it as "now" rather
+            // than dropping it, so a half-written file still delivers the text
+            s.SendAt = Json.GetDate(d, "sendAt", DateTime.UtcNow);
+            if (s.Id <= 0 || s.From <= 0 || s.To <= 0) return null;
+            return s;
         }
 
         private List<object> NotificationsToArray()
