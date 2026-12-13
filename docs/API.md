@@ -370,6 +370,10 @@ earned (useful after an import or a rule change).
 | POST | `/api/messages/delete` | `id` | `{ ok }` (per-side delete) |
 | POST | `/api/messages/revoke` | `id` | `{ message }` — delete for everyone |
 | POST | `/api/messages/pin` | `id`, `on` | `{ pinned }` |
+| POST | `/api/messages/schedule` | `to`, `body`, `sendAt` (ISO), `replyTo` | `{ message }` — a row that waits for its hour |
+| GET | `/api/messages/scheduled` | — | `{ scheduled[{ id, to, replyTo, body, created, sendAt }], max, maxDays }` |
+| POST | `/api/messages/schedule/cancel` | `id` | `{ ok, id }` — the sender only |
+| POST | `/api/messages/schedule/now` | `id` | `{ message }` — send it early |
 | GET | `/api/stickers` | — | `{ enabled, customEnabled, vipOnly, canCreate, maxPacks, maxPerPack, maxKb, packs[{ id, name, mine, shared, stickers[{ id, url }] }] }` || POST | `/api/stickers/pack` | `name` | `{ id, name, mine, shared }` |
 | POST | `/api/stickers/pack/update` | `id`, `name` or `shared` | `{ id, name, shared }` |
 | POST | `/api/stickers/pack/delete` | `id` | `{ ok, removed }` (sticker files are deleted too) |
@@ -393,6 +397,26 @@ received it, even if the pack is private or was deleted afterwards (in which cas
 picture is simply gone and the bubble renders empty). `canCreate` in the catalogue tells
 the client whether to offer the "+" tab at all; a non-VIP user gets `vipOnly: true` and
 `canCreate: false`, and every write answers `403 vip-only`.
+
+**Scheduled messages.** A waiting message is a row in `data/scheduled.json` — text, an
+optional `replyTo`, and `sendAt` — and nothing else happens until its hour. The send is
+done by the supervisor loop (`ui.scheduleTickSec`, default 30 seconds), which hands each
+due row to the same code `POST /api/messages/send` uses, so the recipient gets the usual
+notification, unread counter and long-poll wake-up. Rows that came due while the server
+was down are delivered on the first pass after a restart; they are not dropped. Text and
+a quote only: an attachment would have to keep its file alive until then and collect it
+when the row is cancelled, which is a different feature.
+
+`sendAt` has to be in the future and within `ui.scheduleMaxDays` (default 30, max 365),
+the body goes through the same length limit as a normal message, and one account may
+hold at most `ui.scheduleMaxPerUser` rows (default 20, max 200) — `400 schedule-past`,
+`400 schedule-far`, `400 schedule-full`. Recipient privacy, blocks and chat mutes are
+checked at schedule time *and* again at delivery, because a block can happen in between;
+a row that can no longer be delivered is dropped and the sender gets a `system`
+notification saying why. `GET /api/messages?with=` also carries `scheduled[]` for that
+conversation, which is what the strip above the composer paints from without an extra
+request. Cancelling answers `404 no-schedule` for anyone but the sender, so the table
+leaks no ids.
 
 **Templates (skins).** `site.skins` in the handshake lists the fifteen template ids and
 `site.skin` is the template in force right now (a holiday range from

@@ -235,6 +235,8 @@ namespace Social.Web
             b.Prop("maxCommentLength", _cfg.MaxCommentLength);
             b.Prop("maxMessageLength", _cfg.MaxMessageLength)
                 .Prop("maxMessageImageKB", _cfg.MaxMessageImageKB)
+                .Prop("scheduleMaxPerUser", _cfg.ScheduleMaxPerUser)
+                .Prop("scheduleMaxDays", _cfg.ScheduleMaxDays)
                 .Prop("maxVoiceSec", _cfg.MaxVoiceSec)
                 .Prop("maxFileKB", _cfg.MaxFileKB)
                 .Prop("maxAudioKB", _cfg.MaxAudioKB)
@@ -908,6 +910,10 @@ namespace Social.Web
             if (r == "stickers/remove") { RequireMethod(m, "POST"); HandleStickerRemove(ctx); return; }
             if (r == "messages") { HandleMessages(ctx); return; }
             if (r == "messages/send") { RequireMethod(m, "POST"); HandleMessageSend(ctx); return; }
+            if (r == "messages/schedule") { RequireMethod(m, "POST"); HandleMessageSchedule(ctx); return; }
+            if (r == "messages/scheduled") { RequireMethod(m, "GET"); HandleScheduledList(ctx); return; }
+            if (r == "messages/schedule/cancel") { RequireMethod(m, "POST"); HandleScheduledCancel(ctx); return; }
+            if (r == "messages/schedule/now") { RequireMethod(m, "POST"); HandleScheduledNow(ctx); return; }
             if (r == "messages/read") { RequireMethod(m, "POST"); HandleMessageRead(ctx); return; }
             if (r == "messages/delete") { RequireMethod(m, "POST"); HandleMessageDelete(ctx); return; }
             if (r == "messages/wait") { RequireMethod(m, "GET"); HandleMessagesWait(ctx); return; }

@@ -824,6 +824,145 @@ async function main() {
   ok('the newest id as a cursor would have repeated the page',
     withNewestIds.some(id => pageIds.indexOf(id) >= 0), withNewestIds.join(','));
 
+  // ---- scheduled messages: "send this at 21:00 instead of now"
+  // A waiting message is a row in scheduled.json and nothing else: it must not be
+  // in the conversation, only its sender may cancel it, and when its hour comes it
+  // has to arrive through the normal send path - the recipient's live long poll
+  // wakes up for it exactly as for a message typed by hand.
+  //
+  // The dispatcher looks at the queue every scheduleTickSec. The CI config sets it
+  // to 1 second, so the delivery check below takes a couple of seconds instead of
+  // half a minute; when the suite is pointed at a hand-made instance this lowers it
+  // for the duration of the run, and is skipped if the account is not staff.
+  const schedAdmin = new Client('sched-admin', ADMIN_BASE || BASE);
+  const schedAdminLogin = await schedAdmin.login(ua, 'alice-password-1');
+  if (schedAdminLogin.status === 200 && schedAdmin.user && schedAdmin.user.role === 'admin') {
+    await schedAdmin.call('POST', '/api/admin/settings/save', { ui: { scheduleTickSec: 1 } });
+  }
+
+  const hourAhead = new Date(Date.now() + 3600 * 1000).toISOString();
+  const sched = await bob.call('POST', '/api/messages/schedule',
+    { to: alice.user.id, body: 'scheduled hello ' + stamp, sendAt: hourAhead });
+  ok('a message can be scheduled for later', sched.status === 200 && sched.data.message.id > 0 &&
+    !!sched.data.message.sendAt, String(sched.status) + ' ' +
+    JSON.stringify(sched.data && sched.data.message && sched.data.message.sendAt));
+  const schedId = sched.data && sched.data.message && sched.data.message.id;
+
+  const convWaiting = await alice.call('GET', '/api/messages?with=' + bob.user.id + '&limit=100');
+  ok('a scheduled message is not in the conversation yet',
+    !(convWaiting.data.messages || []).some(m => String(m.body).indexOf('scheduled hello') === 0),
+    JSON.stringify((convWaiting.data.messages || []).length));
+
+  const pastWhen = new Date(Date.now() - 60 * 1000).toISOString();
+  const pastTry = await bob.call('POST', '/api/messages/schedule',
+    { to: alice.user.id, body: 'too late', sendAt: pastWhen });
+  ok('a time in the past is refused', pastTry.status === 400 && pastTry.data.error === 'schedule-past',
+    String(pastTry.status) + ' ' + JSON.stringify(pastTry.data && pastTry.data.error));
+
+  const farWhen = new Date(Date.now() + 400 * 24 * 3600 * 1000).toISOString();
+  const farTry = await bob.call('POST', '/api/messages/schedule',
+    { to: alice.user.id, body: 'too far', sendAt: farWhen });
+  ok('a time beyond the window is refused', farTry.status === 400 && farTry.data.error === 'schedule-far',
+    String(farTry.status) + ' ' + JSON.stringify(farTry.data && farTry.data.error));
+
+  const emptyTry = await bob.call('POST', '/api/messages/schedule',
+    { to: alice.user.id, body: '   ', sendAt: hourAhead });
+  ok('an empty scheduled message is refused', emptyTry.status === 400 && emptyTry.data.error === 'empty',
+    String(emptyTry.status));
+
+  const selfSched = await bob.call('POST', '/api/messages/schedule',
+    { to: bob.user.id, body: 'note to self', sendAt: hourAhead });
+  ok('the privacy gate applies to a scheduled message too', selfSched.status === 403,
+    String(selfSched.status));
+
+  const schedList = await bob.call('GET', '/api/messages/scheduled');
+  ok('the waiting list shows it with the recipient',
+    schedList.status === 200 && schedList.data.scheduled.some(s => s.id === schedId &&
+      s.to && s.to.id === alice.user.id && s.body === 'scheduled hello ' + stamp),
+    JSON.stringify(schedList.data && schedList.data.scheduled.length));
+
+  const foreignCancel = await alice.call('POST', '/api/messages/schedule/cancel', { id: schedId });
+  ok('only the sender can cancel a scheduled message', foreignCancel.status === 404,
+    String(foreignCancel.status));
+
+  // the per-person cap: the shipped default is 20, and it counts what is waiting
+  let capRefused = null;
+  for (let i = 0; i < 21 && !capRefused; i++) {
+    const one = await bob.call('POST', '/api/messages/schedule',
+      { to: alice.user.id, body: 'filler ' + i + ' ' + stamp, sendAt: hourAhead });
+    if (one.status !== 200) capRefused = one;
+  }
+  ok('the per-person cap stops the queue', !!capRefused && capRefused.status === 400 &&
+    capRefused.data.error === 'schedule-full', capRefused ? String(capRefused.status) + ' ' +
+    JSON.stringify(capRefused.data && capRefused.data.error) : 'no refusal');
+  const capList = await bob.call('GET', '/api/messages/scheduled');
+  ok('twenty messages are waiting and no more', capList.data.scheduled.length === 20,
+    String(capList.data.scheduled.length));
+
+  const toCancel = await bob.call('GET', '/api/messages/scheduled');
+  for (const s of toCancel.data.scheduled) {
+    await bob.call('POST', '/api/messages/schedule/cancel', { id: s.id });
+  }
+  const afterCleanup = await bob.call('GET', '/api/messages/scheduled');
+  ok('cancelling empties the waiting list', afterCleanup.data.scheduled.length === 0,
+    String(afterCleanup.data.scheduled.length));
+
+  // the important one: a message scheduled a second from now really arrives, and
+  // the recipient's live long poll wakes up for it like for a typed message
+  const latestBefore = await bob.call('GET', '/api/messages?with=' + alice.user.id + '&limit=1');
+  const latestId = (latestBefore.data.messages || []).reduce((a, m) => Math.max(a, m.id), 0);
+  const soonWhen = new Date(Date.now() + 2000).toISOString();
+  const soon = await bob.call('POST', '/api/messages/schedule',
+    { to: alice.user.id, body: 'clock ' + stamp, sendAt: soonWhen });
+  ok('a message can be scheduled two seconds from now', soon.status === 200 && soon.data.message.id > 0,
+    String(soon.status));
+  const soonId = soon.data && soon.data.message && soon.data.message.id;
+  const woke = await alice.call('GET', '/api/messages/wait?with=' + bob.user.id +
+    '&after=' + latestId + '&timeout=10');
+  const arrived = (woke.data.messages || []).filter(m => m.body === 'clock ' + stamp);
+  ok('the dispatcher delivers it through the live path', arrived.length === 1 &&
+    arrived[0].from === bob.user.id, JSON.stringify((woke.data.messages || []).map(m => m.body)));
+  const soonList = await bob.call('GET', '/api/messages/scheduled');
+  ok('a delivered message leaves the waiting list', !soonList.data.scheduled.some(s => s.id === soonId),
+    JSON.stringify(soonList.data.scheduled.length));
+
+  // a recipient who is not looking gets it as unread: the dispatcher goes through
+  // the normal path, so the unread marker is the one a typed message would leave
+  const unreadWhen = new Date(Date.now() + 2000).toISOString();
+  const unreadSched = await bob.call('POST', '/api/messages/schedule',
+    { to: alice.user.id, body: 'unread ' + stamp, sendAt: unreadWhen });
+  ok('a message can be scheduled for the unread check', unreadSched.status === 200, String(unreadSched.status));
+  await new Promise(r => setTimeout(r, 4000));
+  const unreadConv = await alice.call('GET', '/api/messages?with=' + bob.user.id + '&limit=20');
+  ok('a scheduled message arrives as unread for someone not looking',
+    unreadConv.data.unreadFrom > 0 &&
+    (unreadConv.data.messages || []).some(m => m.body === 'unread ' + stamp),
+    String(unreadConv.data && unreadConv.data.unreadFrom));
+
+  // and a cancelled one never arrives, even after its time has passed
+  const goneWhen = new Date(Date.now() + 2500).toISOString();
+  const gone = await bob.call('POST', '/api/messages/schedule',
+    { to: alice.user.id, body: 'never ' + stamp, sendAt: goneWhen });
+  const goneId = gone.data && gone.data.message && gone.data.message.id;
+  const cancelled = await bob.call('POST', '/api/messages/schedule/cancel', { id: goneId });
+  ok('a scheduled message can be cancelled', cancelled.status === 200 && cancelled.data.ok === true,
+    String(cancelled.status));
+  await new Promise(r => setTimeout(r, 5000));
+  const afterWait = await alice.call('GET', '/api/messages?with=' + bob.user.id + '&limit=100');
+  ok('a cancelled message never arrives',
+    !(afterWait.data.messages || []).some(m => m.body === 'never ' + stamp), '');
+
+  // "send now" is the same delivery, just early
+  const laterWhen = new Date(Date.now() + 3 * 3600 * 1000).toISOString();
+  const later = await bob.call('POST', '/api/messages/schedule',
+    { to: alice.user.id, body: 'now please ' + stamp, sendAt: laterWhen });
+  const laterId = later.data && later.data.message && later.data.message.id;
+  const nowSend = await bob.call('POST', '/api/messages/schedule/now', { id: laterId });
+  ok('"send now" delivers a waiting message early', nowSend.status === 200 &&
+    nowSend.data.message.body === 'now please ' + stamp, String(nowSend.status));
+  const nowList = await bob.call('GET', '/api/messages/scheduled');
+  ok('"send now" removes the row', !nowList.data.scheduled.some(s => s.id === laterId), '');
+
   // ---- calls (signalling only; media is peer to peer)
   const callStart = await alice.call('POST', '/api/call/start', { with: bob.user.id, video: false });
   ok('call started', callStart.status === 200 && callStart.data.call.id > 0 &&
@@ -2412,6 +2551,24 @@ async function main() {
     // put the shipped values back so the rest of the suite sees a normal site
     await admin.call('POST', '/api/admin/settings/save',
       { ui: { stickerPacksPerUser: 10, stickersPerPack: 60, maxStickerKB: 512 } });
+
+    // ---- scheduled messages: the caps are real settings, and silly ones are clamped
+    const schedCfg = await admin.call('POST', '/api/admin/settings/save',
+      { ui: { scheduleMaxPerUser: 5, scheduleMaxDays: 7 } });
+    const schedCfgNow = await admin.call('GET', '/api/admin/settings');
+    ok('the schedule caps save and read back', schedCfg.status === 200 &&
+      schedCfgNow.data.ui.scheduleMaxPerUser === 5 && schedCfgNow.data.ui.scheduleMaxDays === 7,
+      JSON.stringify({ u: schedCfgNow.data.ui.scheduleMaxPerUser, d: schedCfgNow.data.ui.scheduleMaxDays }));
+    const schedSilly = await admin.call('POST', '/api/admin/settings/save',
+      { ui: { scheduleMaxPerUser: 9999, scheduleMaxDays: 0 } });
+    const schedSillyNow = await admin.call('GET', '/api/admin/settings');
+    ok('a silly schedule cap is clamped, not stored', schedSilly.status === 200 &&
+      schedSillyNow.data.ui.scheduleMaxPerUser === 200 && schedSillyNow.data.ui.scheduleMaxDays === 1,
+      JSON.stringify({ u: schedSillyNow.data.ui.scheduleMaxPerUser, d: schedSillyNow.data.ui.scheduleMaxDays }));
+    // the shipped caps again; the tick stays at 1 because the delivery check above
+    // needs it and the CI config sets it there anyway
+    await admin.call('POST', '/api/admin/settings/save',
+      { ui: { scheduleMaxPerUser: 20, scheduleMaxDays: 30 } });
     // and the account-delete switch is a real setting
     const delOff = await admin.call('POST', '/api/admin/settings/save',
       { site: { allowAccountDelete: false } });

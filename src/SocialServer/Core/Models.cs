@@ -445,6 +445,23 @@ namespace Social.Core
         public long PinnedBy;
     }
 
+    /// <summary>
+    /// A message waiting for its hour. Text only on purpose: a picture scheduled
+    /// for tomorrow would have to keep its file alive until then and collect it if
+    /// the row is cancelled, which is a second feature with its own ways of leaking
+    /// disk. A quote is a reference, not a file, so it is safe to keep.
+    /// </summary>
+    public sealed class ScheduledMessage
+    {
+        public long Id;
+        public long From;
+        public long To;
+        public string Body = "";
+        public long ReplyTo;                // 0 = no quote
+        public DateTime Created = DateTime.UtcNow;
+        public DateTime SendAt = DateTime.UtcNow;
+    }
+
     public sealed class Notification
     {
         public long Id;
@@ -556,6 +573,7 @@ namespace Social.Core
         public long NextStickerPackId = 1;
         public long NextStickerId = 1;
         public long NextPostEditId = 1;
+        public long NextScheduledMessageId = 1;
         public long TotalRegistrations;
         public DateTime LastBackup = DateTime.MinValue;
         public string InstallId = "";

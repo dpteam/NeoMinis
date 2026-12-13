@@ -30,6 +30,7 @@ namespace Social
         private DateTime _lastHealthLog = DateTime.UtcNow;
         private DateTime _lastStatsSave = DateTime.UtcNow;
         private DateTime _lastSaveCheck = DateTime.UtcNow;
+        private DateTime _lastScheduleCheck = DateTime.MinValue;
         private bool _readOnlyLogged;
 
         public AppSupervisor(SocialApp app)
@@ -106,6 +107,20 @@ namespace Social
                     // stories really do disappear on time, files included
                     if (_app.WebPublic != null && _app.WebPublic.Api != null)
                         _app.WebPublic.Api.SweepStories();
+
+                    // Scheduled messages whose hour has come. This is the same send
+                    // path the composer uses, so the recipient gets the notification,
+                    // the unread counter and the long-poll wake-up they would have got
+                    // from a message typed by hand. _lastScheduleCheck starts at
+                    // MinValue on purpose: the first pass after a start also clears
+                    // whatever came due while the server was down, instead of dropping
+                    // it silently.
+                    if (_app.WebPublic != null && _app.WebPublic.Api != null &&
+                        (now - _lastScheduleCheck).TotalSeconds >= _app.Config.ScheduleTickSec)
+                    {
+                        _lastScheduleCheck = now;
+                        _app.WebPublic.Api.DispatchScheduledMessages();
+                    }
 
                     // peak online
                     _app.Stats.NotePeak(_app.Store.CountOnline(_app.Config.OnlineWindowSec));

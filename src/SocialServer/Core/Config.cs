@@ -200,6 +200,13 @@ namespace Social.Core
         public int GiftPerHour = 30;
         public int MaxGiftMessage = 300;
 
+        // Scheduled messages: "send this at 21:00". The pending rows are capped per
+        // person, the target time has to stay inside a window, and the dispatcher
+        // wakes up every scheduleTickSec (1 is what the test suite runs with).
+        public int ScheduleMaxPerUser = 20;
+        public int ScheduleMaxDays = 30;
+        public int ScheduleTickSec = 30;
+
         // voice and video calls
         public int MaxCallMembers = 8;
         // Comma separated ICE servers; empty = LAN only, no external lookups.
@@ -662,6 +669,9 @@ namespace Social.Core
                     else if (key == "effectsenabled") EffectsEnabled = Bool(val, EffectsEnabled);
                     else if (key == "font") Font = NormalizeFont(val);
                     else if (key == "soundpack") SoundPack = NormalizePack(val);
+                    else if (key == "schedulemaxperuser") ScheduleMaxPerUser = Int(val, ScheduleMaxPerUser);
+                    else if (key == "schedulemaxdays") ScheduleMaxDays = Int(val, ScheduleMaxDays);
+                    else if (key == "scheduleticksec") ScheduleTickSec = Int(val, ScheduleTickSec);
                     break;
             }
         }
@@ -747,6 +757,12 @@ namespace Social.Core
             if (AppValueBytes > 65536) AppValueBytes = 65536;
             if (MessageRevokeMin < 0) MessageRevokeMin = 0;
             if (MessageRevokeMin > 10080) MessageRevokeMin = 10080;
+            if (ScheduleMaxPerUser < 1) ScheduleMaxPerUser = 1;
+            if (ScheduleMaxPerUser > 200) ScheduleMaxPerUser = 200;
+            if (ScheduleMaxDays < 1) ScheduleMaxDays = 1;
+            if (ScheduleMaxDays > 365) ScheduleMaxDays = 365;
+            if (ScheduleTickSec < 1) ScheduleTickSec = 1;
+            if (ScheduleTickSec > 600) ScheduleTickSec = 600;
             if (PushTtlSec < 60) PushTtlSec = 60;
             if (PushTtlSec > 2419200) PushTtlSec = 2419200;
             if (PushMaxPerUser < 1) PushMaxPerUser = 1;

@@ -378,6 +378,25 @@ namespace Social.Web
             return b.ToString();
         }
 
+        /// <summary>
+        /// One waiting message, as the composer sees it: the id to cancel it by, the
+        /// text, when it goes out, and who it is for - the sender's own list shows
+        /// "to Nina, 21:00", the per-conversation strip ignores the recipient.
+        /// </summary>
+        private string ScheduledView(ScheduledMessage s)
+        {
+            JsonBuilder b = new JsonBuilder(384);
+            b.BeginObject();
+            b.Prop("id", s.Id);
+            b.Name("to").Raw(UserSummary(_store.FindUser(s.To)));
+            b.Prop("body", s.Body);
+            b.Prop("replyTo", s.ReplyTo);
+            b.Prop("created", Util.Iso(s.Created));
+            b.Prop("sendAt", Util.Iso(s.SendAt));
+            b.EndObject();
+            return b.ToString();
+        }
+
         private string NotificationView(Notification n, User viewer)
         {
             if (n == null) return "null";
