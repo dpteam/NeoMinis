@@ -413,8 +413,13 @@ namespace Social.Web
             }
             if (_cfg.InviteOnly)
             {
-                string invite = Json.GetString(body, "invite", "");
-                if (!Crypto.FixedEquals(invite.Trim(), _cfg.InviteCode)) throw new ApiException(403, "invite", "An invite code is required");
+                // An empty configured code closes registration rather than opening it:
+                // FixedEquals("", "") is true, so the old check let anybody in with an
+                // empty invite box the moment an operator ticked "invite only" without
+                // also setting a code - which the panel had no field for.
+                string invite = Json.GetString(body, "invite", "").Trim();
+                if (_cfg.InviteCode.Length == 0 || !Crypto.FixedEquals(invite, _cfg.InviteCode))
+                    throw new ApiException(403, "invite", "An invite code is required");
             }
 
             string displayName = Json.GetString(body, "displayName", username);
@@ -480,21 +485,23 @@ namespace Social.Web
                 throw new ApiException(400, "auth-headers", "Missing authentication headers");
             if (!Crypto.IsHex(verifier, 64, 64)) throw new ApiException(400, "bad-verifier", "Bad verifier");
             if (!Crypto.IsHex(salt, 32, 32)) throw new ApiException(400, "bad-salt", "Bad salt");
+            if (_web.AccountBlocked(username))
+                throw new ApiException(429, "locked", "Too many attempts at this account, try later");
 
             User user = _store.FindUser(username);
             if (user == null || user.Deleted)
             {
-                _web.RegisterAuthFailure(ip);
+                _web.RegisterAuthFailure(ip, username);
                 throw new ApiException(401, "bad-credentials", "Wrong username or password");
             }
 
             byte[] k0 = Crypto.DeriveKey(verifier, salt, _cfg.KdfIterations);
             try { VerifySigned(req, k0, "login", ip); }
-            catch (ApiException) { _web.RegisterAuthFailure(ip); throw; }
+            catch (ApiException) { _web.RegisterAuthFailure(ip, username); throw; }
 
             if (!_store.CheckVerifier(user, verifier))
             {
-                _web.RegisterAuthFailure(ip);
+                _web.RegisterAuthFailure(ip, username);
                 _store.MarkUserDirty(user);
                 Log.Warn("AUTH", "failed login @" + user.Username + " from " + ip);
                 throw new ApiException(401, "bad-credentials", "Wrong username or password");

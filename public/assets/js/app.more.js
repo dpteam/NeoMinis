@@ -154,6 +154,18 @@
     pop.className = 'sticker-pop hidden';
   });
 
+  // Same idea for the attach menu. This used to be bound inside bindChat, which
+  // runs on every conversation render, so each chat you opened added another
+  // document listener that was never removed and kept its own detached menu alive.
+  document.addEventListener('click', function (e) {
+    var menu = document.getElementById('chat-attach-menu');
+    if (!menu || menu.className.indexOf('hidden') >= 0) return;
+    var btn = document.getElementById('chat-attach-btn');
+    if (btn && (btn === e.target || (btn.contains && btn.contains(e.target)))) return;
+    if (menu.contains && menu.contains(e.target)) return;
+    menu.className = 'attach-menu hidden';
+  });
+
   // Per-conversation drafts. Text you typed and did not send is the most annoying
   // thing to lose, and switching threads to check something is exactly when it
   // happens, so the draft is kept per peer in localStorage - it survives a reload,
@@ -885,14 +897,8 @@
       var open = attachMenu.className.indexOf('hidden') < 0;
       if (open) closeAttachMenu(); else openAttachMenu();
     });
-    // a click outside closes the menu; the same listener is added once in the
-    // module scope for the sticker page, this one is bound to the form
-    document.addEventListener('click', function (e) {
-      if (!attachMenu || attachMenu.className.indexOf('hidden') >= 0) return;
-      if (attachBtn && (attachBtn === e.target || (attachBtn.contains && attachBtn.contains(e.target)))) return;
-      if (attachMenu.contains && attachMenu.contains(e.target)) return;
-      closeAttachMenu();
-    });
+    // the click-outside handler for this menu lives at module scope (see the top of
+    // the file): binding it here meant one leaked document listener per conversation
 
     // attachments: pictures (one or an album of up to 6) or a single short clip
     document.getElementById('chat-file-btn').addEventListener('click', function () {
@@ -4962,6 +4968,9 @@
         select('cfg-theme', T('settings.theme'), [['light', T('theme.light')], ['dark', T('theme.dark')], ['oled', T('theme.oled')]], s.defaultTheme) +
         check('cfg-registration', T('admin.registrationOpen'), s.registration) +
         check('cfg-invite', T('admin.inviteOnly'), s.inviteOnly) +
+        field('cfg-invitecode', T('admin.inviteCode'), s.inviteCode || '') +
+        '<div class="hint" style="margin:-4px 0 8px">' + T('admin.inviteCodeHint') + '</div>' +
+        check('cfg-defaultsound', T('admin.defaultSound'), s.defaultSound !== false) +
         field('cfg-perip', T('admin.accountsPerIp'), s.accountsPerIp, 'number', ' min="0" max="100"') +
         check('cfg-firstadmin', T('admin.firstUserAdmin'), s.firstUserAdmin) +
         check('cfg-accountdelete', T('admin.allowAccountDelete'), s.allowAccountDelete !== false) +
@@ -5005,6 +5014,18 @@
         field('cfg-commentspm', T('admin.commentsPer10Min'), lim.commentsPer10Min, 'number', ' min="1"') +
         '</div>' +
         field('cfg-msgpm', T('admin.messagesPerMin'), lim.messagesPerMin, 'number', ' min="1"') +
+        '<div class="inline-fields">' +
+        field('cfg-likespm', T('admin.likesPerMin'), lim.likesPerMin, 'number', ' min="1"') +
+        field('cfg-searchpm', T('admin.searchPerMin'), lim.searchPerMin, 'number', ' min="1"') +
+        '</div>' +
+        field('cfg-reportph', T('admin.reportsPerHour'), lim.reportsPerHour, 'number', ' min="1"') +
+        '<div class="inline-fields">' +
+        field('cfg-nameLen', T('admin.maxNameLength'), lim.maxNameLength, 'number', ' min="4"') +
+        field('cfg-statusLen', T('admin.maxStatusLength'), lim.maxStatusLength, 'number', ' min="10"') +
+        '</div><div class="inline-fields">' +
+        field('cfg-bioLen', T('admin.maxBioLength'), lim.maxBioLength, 'number', ' min="0"') +
+        field('cfg-userLen', T('admin.maxUsernameLength'), lim.maxUsernameLength, 'number', ' min="4"') +
+        '</div>' +
         '<div class="inline-fields">' +
         field('cfg-postlen', T('admin.maxPostLength'), lim.maxPostLength, 'number', ' min="200"') +
         field('cfg-commentlen', T('admin.maxCommentLength'), lim.maxCommentLength, 'number', ' min="100"') +
@@ -5167,6 +5188,8 @@
             defaultLanguage: App.val('cfg-lang'), defaultTheme: App.val('cfg-theme'),
             registration: document.getElementById('cfg-registration').checked,
             inviteOnly: document.getElementById('cfg-invite').checked,
+            inviteCode: App.val('cfg-invitecode'),
+            defaultSound: document.getElementById('cfg-defaultsound').checked,
             accountsPerIp: Number(App.val('cfg-perip')),
             firstUserAdmin: document.getElementById('cfg-firstadmin').checked,
             allowAccountDelete: document.getElementById('cfg-accountdelete').checked,
@@ -5197,6 +5220,13 @@
             messagesPerMin: Number(App.val('cfg-msgpm')),
             maxPostLength: Number(App.val('cfg-postlen')),
             maxCommentLength: Number(App.val('cfg-commentlen')),
+            likesPerMin: Number(App.val('cfg-likespm')),
+            searchPerMin: Number(App.val('cfg-searchpm')),
+            reportsPerHour: Number(App.val('cfg-reportph')),
+            maxNameLength: Number(App.val('cfg-nameLen')),
+            maxStatusLength: Number(App.val('cfg-statusLen')),
+            maxBioLength: Number(App.val('cfg-bioLen')),
+            maxUsernameLength: Number(App.val('cfg-userLen')),
             maxMessageLength: Number(App.val('cfg-msglen')),
             maxMessageImageKB: Number(App.val('cfg-msgimagekb')),
             maxVoiceKB: Number(App.val('cfg-voicekb')),

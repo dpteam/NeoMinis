@@ -78,7 +78,8 @@ if (Test-Path $example) {
     # accounts from 127.0.0.1 - the cap itself is tested through the admin API
     (Get-Content $example -Raw) -replace 'requireCaptcha=true', 'requireCaptcha=false' `
         -replace '(?m)^guestMode=false', 'guestMode=true' `
-        -replace '(?m)^accountsPerIp=\d+', 'accountsPerIp=0' |
+        -replace '(?m)^accountsPerIp=\d+', 'accountsPerIp=0' `
+        -replace '(?m)^registrationsPerHour=\d+', 'registrationsPerHour=500' |
         Set-Content -Path $cfgPath -Encoding UTF8
 } else {
     Remove-Item -Path $cfgPath -ErrorAction SilentlyContinue

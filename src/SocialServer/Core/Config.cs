@@ -244,9 +244,9 @@ namespace Social.Core
         public int MaxPostImageKB = 4096;
         // how long an ordinary user may still edit a post, 0 = forever
         public int EditWindowMin = 0;
-        public int HistorySize = 200;
         public int LogRingSize = 1500;
         public int NotificationsPerUser = 200;
+        // how many messages of a conversation are scanned to find the unread divider
         public int MessagesPerThread = 500;
 
         // --------------------------------------------------------- [storage]
@@ -605,7 +605,6 @@ namespace Social.Core
                     else if (key == "maxusernamelength") MaxUsernameLength = Int(val, MaxUsernameLength);
                     else if (key == "maxavatarkb") MaxAvatarKB = Int(val, MaxAvatarKB);
                     else if (key == "maxpostimagekb") MaxPostImageKB = Int(val, MaxPostImageKB);
-                    else if (key == "historysize") HistorySize = Int(val, HistorySize);
                     else if (key == "logringsize") LogRingSize = Int(val, LogRingSize);
                     else if (key == "notificationsperuser") NotificationsPerUser = Int(val, NotificationsPerUser);
                     else if (key == "messagesperthread") MessagesPerThread = Int(val, MessagesPerThread);

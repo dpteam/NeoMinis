@@ -404,18 +404,10 @@ namespace Social.Web
                 }
             }
 
-            string image = "";
-            if (!string.IsNullOrEmpty(imageData))
-            {
-                string err;
-                image = _media.SaveDataUrl(imageData, "post", _cfg.MaxPostImageKB, out err);
-                if (image == null) throw new ApiException(400, err, "Image could not be saved");
-            }
-
-            Post post = _store.CreatePost(ctx.User.Id, wallId, groupId, text, image, visibility);
-            post.Video = Util.SingleLine(video, 500);
-
-            // optional scheduled publication
+            // Validate the schedule and the poll BEFORE anything is written. They used
+            // to be checked after CreatePost, so a bad schedule answered 400 while a
+            // live, unscheduled post sat in the feed and nothing rolled it back.
+            DateTime scheduledFor = DateTime.MinValue;
             string scheduledRaw = BodyStr(ctx, "scheduledFor", "").Trim();
             if (scheduledRaw.Length > 0)
             {
@@ -427,27 +419,48 @@ namespace Social.Web
                     throw new ApiException(400, "bad-schedule", "Pick a time in the future");
                 if (when > DateTime.UtcNow.AddDays(365))
                     throw new ApiException(400, "bad-schedule", "That is too far in the future");
-                post.ScheduledFor = when;
+                scheduledFor = when;
             }
 
+            string pollQuestion = "";
+            List<string> pollOptions = null;
             Dictionary<string, object> poll = Json.Get(ctx.Body, "poll") as Dictionary<string, object>;
             if (poll != null)
             {
-                string question = Util.SingleLine(Json.GetString(poll, "question", ""), Polls.MaxQuestionLength);
+                pollQuestion = Util.SingleLine(Json.GetString(poll, "question", ""), Polls.MaxQuestionLength);
                 List<object> rawOptions = Json.Get(poll, "options") as List<object>;
-                List<string> options = new List<string>();
+                pollOptions = new List<string>();
                 if (rawOptions != null)
                 {
-                    for (int i = 0; i < rawOptions.Count && options.Count < Polls.MaxOptions; i++)
+                    for (int i = 0; i < rawOptions.Count && pollOptions.Count < Polls.MaxOptions; i++)
                     {
                         string o = Util.SingleLine(rawOptions[i] as string ?? "", Polls.MaxOptionLength);
-                        if (o.Length > 0) options.Add(o);
+                        if (o.Length > 0) pollOptions.Add(o);
                     }
                 }
-                if (question.Length == 0) throw new ApiException(400, "bad-poll", "A poll needs a question");
-                if (options.Count < 2) throw new ApiException(400, "bad-poll", "A poll needs at least two options");
-                _store.SetPoll(post.Id, question, options);
+                if (pollQuestion.Length == 0) throw new ApiException(400, "bad-poll", "A poll needs a question");
+                if (pollOptions.Count < 2) throw new ApiException(400, "bad-poll", "A poll needs at least two options");
             }
+
+            string image = "";
+            if (!string.IsNullOrEmpty(imageData))
+            {
+                string err;
+                image = _media.SaveDataUrl(imageData, "post", _cfg.MaxPostImageKB, out err);
+                if (image == null) throw new ApiException(400, err, "Image could not be saved");
+            }
+
+            Post post = _store.CreatePost(ctx.User.Id, wallId, groupId, text, image, visibility);
+            post.Video = Util.SingleLine(video, 500);
+            // direct writes on the row need the dirty flag: the supervisor may flush
+            // between CreatePost and here, and then the video link would be lost
+            if (post.Video.Length > 0) _store.MarkPostDirty(post);
+            if (scheduledFor != DateTime.MinValue)
+            {
+                post.ScheduledFor = scheduledFor;
+                _store.MarkPostDirty(post);
+            }
+            if (pollOptions != null) _store.SetPoll(post.Id, pollQuestion, pollOptions);
 
             ctx.User.LastPostAt = DateTime.UtcNow;
             _store.MarkUserDirty(ctx.User);
@@ -1464,6 +1477,10 @@ namespace Social.Web
                 throw new ApiException(400, "too-many-playlists", "Delete a playlist first");
 
             Playlist p = _store.SavePlaylist(id, ctx.User.Id, name, null);
+            // SavePlaylist answers null when the id belongs to somebody else's
+            // playlist; creating a copy under the caller's name instead would be
+            // the wrong kind of helpful
+            if (p == null) throw new ApiException(404, "no-playlist", "That playlist is not yours");
             JsonBuilder b = new JsonBuilder(256);
             b.BeginObject();
             b.Prop("id", p.Id).Prop("name", p.Name).Prop("count", p.Items.Count);
@@ -1830,7 +1847,10 @@ namespace Social.Web
             long before = LongQuery(ctx, "before");
             // remember where the unread block starts before it is marked read
             long firstUnread = 0;
-            List<Message> all = _store.Conversation(ctx.User.Id, other.Id, 0, 200);
+            // `messagesPerThread` was parsed from config.ini and never read: this
+            // literal is what the setting always meant
+            int scanCap = _cfg.MessagesPerThread > 0 ? _cfg.MessagesPerThread : 200;
+            List<Message> all = _store.Conversation(ctx.User.Id, other.Id, 0, scanCap);
             for (int i = all.Count - 1; i >= 0; i--)
             {
                 Message m = all[i];
@@ -1906,6 +1926,17 @@ namespace Social.Web
                 string.IsNullOrEmpty(videoData) && sticker.Length == 0)
                 throw new ApiException(400, "empty", "Write something first");
 
+            // The quote is checked before anything is written to disk. It used to be
+            // checked at the very end, after the picture, the voice note, the clip and
+            // the attachment were all saved, so a bad reply id answered 400 and left
+            // four orphan files behind - the album branch rolled back, the rest did not.
+            if (replyTo > 0)
+            {
+                Message quoted = _store.FindMessage(replyTo);
+                if (quoted == null || (quoted.From != ctx.User.Id && quoted.To != ctx.User.Id))
+                    throw new ApiException(400, "bad-reply", "The quoted message is not part of this conversation");
+            }
+
             string image = "";
             string images = "";
             if (albumData.Count > 0)
@@ -1971,12 +2002,6 @@ namespace Social.Web
                 string fileMime;
                 byte[] raw = Util.ParseDataUrl(fileData, out fileMime);
                 fileSize = raw == null ? 0 : raw.Length;
-            }
-            if (replyTo > 0)
-            {
-                Message quoted = _store.FindMessage(replyTo);
-                if (quoted == null || (quoted.From != ctx.User.Id && quoted.To != ctx.User.Id))
-                    throw new ApiException(400, "bad-reply", "The quoted message is not part of this conversation");
             }
 
             Message m = _store.CreateMessage(ctx.User.Id, target.Id, text, image, images, audio, audioSec, replyTo, 0,

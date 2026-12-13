@@ -698,7 +698,13 @@ namespace Social.Core
 
         public List<User> RecentUsers(int limit)
         {
-            List<User> list = new List<User>(_users);
+            List<User> list;
+            lock (_sync)
+            {
+                // copying the list while a registration appends to it throws, and the
+                // admin overview is where that would surface as a 500
+                list = new List<User>(_users);
+            }
             list.Sort(delegate(User a, User b) { return b.Created.CompareTo(a.Created); });
             if (limit > 0 && list.Count > limit) list.RemoveRange(limit, list.Count - limit);
             return list;
@@ -1598,11 +1604,16 @@ namespace Social.Core
         {
             lock (_sync)
             {
+                // Messages are newest-first, so the first match is the newest message
+                // I sent. If that one is still unread, returning MinValue would erase
+                // the "read up to" line that the earlier, read messages earned - the
+                // indicator vanished the moment you sent a follow-up.
                 for (int i = 0; i < _messages.Count; i++)
                 {
                     Message m = _messages[i];
                     if (m.From != viewer || m.To != other || m.DeletedByFrom) continue;
-                    return m.Read ? m.Created : DateTime.MinValue;
+                    if (!m.Read) continue;
+                    return m.Created;
                 }
                 return DateTime.MinValue;
             }
@@ -2989,6 +3000,11 @@ namespace Social.Core
             lock (_sync)
             {
                 EnsureWritable();
+                // re-check inside the lock: the router checks first, but two parallel
+                // creates both pass that check and then both insert, which produces two
+                // channels with the same name - and the name doubles as the call room
+                for (int i = 0; i < _channels.Count; i++)
+                    if (string.Equals(_channels[i].Name, name, StringComparison.OrdinalIgnoreCase)) return null;
                 Channel c = new Channel();
                 c.Id = _meta.NextChannelId++;
                 c.Name = name;
@@ -3339,6 +3355,10 @@ namespace Social.Core
                 {
                     if (_appGrants[i].Id != grantId) continue;
                     _appGrants[i].LastUsed = DateTime.UtcNow;
+                    // lastUsed is serialized and shown to the user, so the stamp needs
+                    // the dirty flag or "the apps you approved" says "never used" after
+                    // every restart
+                    MarkAppGrants();
                     return true;
                 }
                 return false;
@@ -4594,6 +4614,9 @@ namespace Social.Core
             {
                 EnsureWritable();
                 Playlist p = id > 0 ? FindPlaylist(id, owner) : null;
+                // an id that is not the caller's playlist is not a request to create
+                // one: it is a request that must be refused, so the caller can say so
+                if (id > 0 && p == null) return null;
                 if (p == null)
                 {
                     p = new Playlist();
@@ -4604,9 +4627,12 @@ namespace Social.Core
                 }
                 p.Name = Util.SingleLine(name ?? "", 80);
                 if (p.Name.Length == 0) p.Name = "Playlist";
-                p.Items = new List<long>();
+                // Only replace the tracks when the caller actually sent some. A rename
+                // sends no items, and this used to wipe the playlist to an empty list
+                // on every rename - the documented contract is "rename", not "clear".
                 if (items != null)
                 {
+                    p.Items = new List<long>();
                     for (int i = 0; i < items.Count && p.Items.Count < 200; i++)
                         if (items[i] > 0 && !p.Items.Contains(items[i])) p.Items.Add(items[i]);
                 }

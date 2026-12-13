@@ -978,24 +978,90 @@ namespace Social.Web
 
         public void RegisterAuthFailure(string ip)
         {
+            RegisterAuthFailure(ip, null);
+        }
+
+        /// <summary>
+        /// True when this account has failed enough times to be locked for a while.
+        /// Separate from the per-IP check on purpose: one person's typos must not lock
+        /// out everybody behind the same address.
+        /// </summary>
+        public bool AccountBlocked(string username)
+        {
+            if (string.IsNullOrEmpty(username)) return false;
+            DateTime now = DateTime.UtcNow;
+            lock (_rateLock)
+            {
+                FailWindow u;
+                if (!_authFails.TryGetValue("u:" + username.ToLowerInvariant(), out u)) return false;
+                return u.BlockedUntilUtc > now;
+            }
+        }
+
+        /// <summary>
+        /// Counts one failed attempt. <paramref name="username"/> is optional and, when
+        /// given, also counts against that account: an attacker who rotates through a
+        /// proxy pool still only gets <c>maxFailedLoginsPerUser</c> tries at one name.
+        ///
+        /// The counting window used to be a hardcoded 300 s while <c>banSeconds</c> sat
+        /// unread in the config; a second lockout inside the window now escalates from
+        /// <c>loginLockSeconds</c> to <c>banSeconds</c>, which is what that setting
+        /// always promised.
+        /// </summary>
+        public void RegisterAuthFailure(string ip, string username)
+        {
             DateTime now = DateTime.UtcNow;
             lock (_rateLock)
             {
                 FailWindow w;
                 if (!_authFails.TryGetValue(ip, out w) || (now - w.StartUtc).TotalSeconds > 300)
                 {
-                    w = new FailWindow();
+                    // a stale window keeps its Lockouts: it is the same object being
+                    // reset, and an escalation must survive the cool-off
+                    if (w == null) w = new FailWindow();
                     w.StartUtc = now;
                     w.Count = 0;
                     _authFails[ip] = w;
                 }
                 w.Count++;
-                if (w.Count >= _cfg.MaxFailedLoginsPerIp)
+
+                int limit = _cfg.MaxFailedLoginsPerIp;
+                // The per-account counter locks the ACCOUNT, not the address. Folding
+                // it into the per-IP limit looked tidy and was wrong: one account with
+                // a typo habit blocked everybody behind the same NAT, registrations
+                // included.
+                if (!string.IsNullOrEmpty(username) && _cfg.MaxFailedLoginsPerUser > 0)
                 {
-                    w.BlockedUntilUtc = now.AddSeconds(_cfg.LoginLockSeconds);
+                    string key = "u:" + username.ToLowerInvariant();
+                    FailWindow u;
+                    if (!_authFails.TryGetValue(key, out u) || (now - u.StartUtc).TotalSeconds > 300)
+                    {
+                        if (u == null) u = new FailWindow();
+                        u.StartUtc = now;
+                        u.Count = 0;
+                        _authFails[key] = u;
+                    }
+                    u.Count++;
+                    if (u.Count >= _cfg.MaxFailedLoginsPerUser)
+                    {
+                        u.BlockedUntilUtc = now.AddSeconds(_cfg.LoginLockSeconds);
+                        u.Count = 0;
+                        u.StartUtc = now;
+                        Log.Warn("SEC", "too many failures for account " + username + ": locked for " +
+                                         _cfg.LoginLockSeconds + "s");
+                    }
+                }
+
+                if (w.Count >= limit)
+                {
+                    w.Lockouts++;
+                    int seconds = _cfg.LoginLockSeconds;
+                    // a repeat offender gets the long ban, not another short nap
+                    if (w.Lockouts >= 2 && _cfg.BanSeconds > seconds) seconds = _cfg.BanSeconds;
+                    w.BlockedUntilUtc = now.AddSeconds(seconds);
                     w.Count = 0;
                     w.StartUtc = now;
-                    Log.Warn("SEC", "auth failures from " + ip + ": blocked for " + _cfg.LoginLockSeconds + "s");
+                    Log.Warn("SEC", "auth failures from " + ip + ": blocked for " + seconds + "s");
                 }
             }
         }
@@ -1055,6 +1121,9 @@ namespace Social.Web
             public DateTime StartUtc;
             public int Count;
             public DateTime BlockedUntilUtc;
+            /// <summary>How many times this address has already been locked out, so a
+            /// repeat offender escalates to a real ban instead of a short cool-off.</summary>
+            public int Lockouts;
         }
     }
 

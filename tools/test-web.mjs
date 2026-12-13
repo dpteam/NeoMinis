@@ -137,14 +137,18 @@ class Client {
     return { status: r.status, data, raw: r };
   }
 
-  async register(username, password, displayName) {
+  async register(username, password, displayName, invite) {
     const hs = await this.handshake();
     const verifier = verifierOf(password, username, this.iterations);
     const salt = crypto.randomBytes(16).toString('hex');
     const k0 = pbkdf2(Buffer.from(verifier, 'utf8'), fromHex(salt), this.iterations, 32);
+    const body = { displayName: displayName || username, captchaId: '', captcha: '' };
+    // only sent when asked for: an empty field is not the same as no field to the
+    // invite gate, and the default path must keep working with the gate off
+    if (invite !== undefined) body.invite = invite;
     const r = await this.authCall('/api/register', {
       'X-Auth-User': username, 'X-Auth-Verifier': verifier, 'X-Auth-Salt': salt
-    }, k0, { displayName: displayName || username, captchaId: '', captcha: '' });
+    }, k0, body);
     if (r.status === 200 && r.data) {
       this.key = pbkdf2(Buffer.from(verifier, 'utf8'), fromHex(r.data.sessionSalt), this.iterations, 32);
       this.user = r.data.user;
@@ -1413,9 +1417,20 @@ async function main() {
   ok('author is not in the viewer list',
     !(viewersAgain.data.viewers || []).some(v => v.id === alice.user.id), '');
 
+  // ---- a private profile's story cannot be marked seen by a stranger. Without the
+  // gate anybody who guessed an id could write themselves into the "seen by" list.
+  await alice.call('POST', '/api/settings', { privacy: 'private' });
+  const strangerSeen = await stranger3.call('POST', '/api/story/seen', { id: storyId });
+  ok('a stranger cannot mark a private story as seen', strangerSeen.status === 403,
+    String(strangerSeen.status));
+  const viewersPrivate = await alice.call('GET', '/api/story/viewers?id=' + storyId);
+  ok('the stranger did not get into the viewer list',
+    (viewersPrivate.data.viewers || []).length === 1,
+    JSON.stringify((viewersPrivate.data.viewers || []).map(v => v.username)));
+  await alice.call('POST', '/api/settings', { privacy: 'public' });
+
   const storySeenByBob = await bob.call('GET', '/api/stories');
-  const bobSees = (storySeenByBob.data.groups || []).filter(g => g.user && g.user.id === alice.user.id)[0];
-  ok('a watched story is no longer "unseen"', !!bobSees && bobSees.unseen === false, '');
+  const bobSees = (storySeenByBob.data.groups || []).filter(g => g.user && g.user.id === alice.user.id)[0];  ok('a watched story is no longer "unseen"', !!bobSees && bobSees.unseen === false, '');
 
   const foreignStoryDelete = await bob.call('POST', '/api/story/delete', { id: storyId });
   ok("nobody else deletes somebody's story", foreignStoryDelete.status === 403, String(foreignStoryDelete.status));
@@ -1737,6 +1752,19 @@ async function main() {
   const readState = await bob.call('GET', '/api/messages/wait?with=' + alice.user.id + '&after=0&timeout=1');
   ok('read receipt reported', readState.status === 200 && readState.data.read === true, JSON.stringify(readState.data && readState.data.read));
 
+  // ---- the read receipt must survive a newer, still-unread message from me.
+  // A read up to the newest message that happens to be unread used to answer
+  // "nothing read", which blanked the indicator the moment you sent a follow-up.
+  await alice.call('GET', '/api/messages?with=' + bob.user.id + '&limit=60');   // alice reads bob's
+  const rcSeen = await bob.call('GET', '/api/messages/wait?with=' + alice.user.id + '&after=0&timeout=1');
+  const rcReadUpTo = rcSeen.data && rcSeen.data.readUpTo;
+  ok('the receipt names a time before the follow-up', !!rcReadUpTo, JSON.stringify(rcReadUpTo));
+  await bob.call('POST', '/api/messages/send', { to: alice.user.id, body: 'a follow-up nobody read yet' });
+  const rcAfter = await bob.call('GET', '/api/messages/wait?with=' + alice.user.id + '&after=0&timeout=1');
+  ok('an unread follow-up does not erase the earlier receipt',
+    !!rcAfter.data.readUpTo && rcAfter.data.readUpTo === rcReadUpTo,
+    JSON.stringify({ before: rcReadUpTo, after: rcAfter.data.readUpTo }));
+
   const group = await alice.call('POST', '/api/group/create', { name: 'Test Group ' + stamp, description: 'x', visibility: 'public' });
   ok('group created', group.status === 200 && group.data.group.id > 0, String(group.status));
   const gid = group.data && group.data.group.id;
@@ -1851,6 +1879,53 @@ async function main() {
     String(edit.status));
   const editBad = await bob.call('POST', '/api/post/edit', { id: postId, body: 'hijack' });
   ok('foreign post edit refused', editBad.status === 403, String(editBad.status));
+
+  // ---- a post rejected for a bad schedule or poll must not be published
+  const ownWallBefore = (await alice.call('GET', '/api/wall?user=' + alice.user.id)).data.posts.length;
+  const schedPast = await alice.call('POST', '/api/post',
+    { body: 'scheduled into the past', scheduledFor: '2000-01-01T00:00:00Z' });
+  ok('a past schedule is refused', schedPast.status === 400, String(schedPast.status));
+  const ownWallAfterSched = (await alice.call('GET', '/api/wall?user=' + alice.user.id)).data.posts.length;
+  ok('a refused schedule leaves no post behind', ownWallAfterSched === ownWallBefore,
+    ownWallBefore + ' -> ' + ownWallAfterSched);
+
+  const pollOneOption = await alice.call('POST', '/api/post',
+    { body: 'poll with one option', poll: { question: 'one?', options: ['only'] } });
+  ok('a one-option poll is refused', pollOneOption.status === 400, String(pollOneOption.status));
+  const ownWallAfterPoll = (await alice.call('GET', '/api/wall?user=' + alice.user.id)).data.posts.length;
+  ok('a refused poll leaves no post behind', ownWallAfterPoll === ownWallBefore,
+    ownWallBefore + ' -> ' + ownWallAfterPoll);
+
+  // ---- a playlist rename must not empty the playlist
+  const plLibrary = await alice.call('GET', '/api/media?kind=audio');
+  let plMediaId = ((plLibrary.data && plLibrary.data.items) || [])[0] && plLibrary.data.items[0].id;
+  if (!plMediaId) {
+    const plUpload = await alice.call('POST', '/api/media/upload', {
+      kind: 'audio', fileName: 'pl.wav', data: TRACK, title: 'Playlist track', artist: 'Tester', duration: 3
+    });
+    plMediaId = plUpload.data && plUpload.data.item && plUpload.data.item.id;
+  }
+  ok('a track to put in the playlist', !!plMediaId, JSON.stringify(plLibrary.status));
+  const plCreated = await alice.call('POST', '/api/playlist/save', { name: 'Suite list ' + stamp });
+  const plNewId = plCreated.data && plCreated.data.id;
+  ok('a playlist can be created', plCreated.status === 200 && plNewId > 0, String(plCreated.status));
+  const plItemAdd = await alice.call('POST', '/api/playlist/item', { id: plNewId, media: plMediaId, add: true });
+  ok('the track can be added to the playlist', plItemAdd.status === 200, String(plItemAdd.status));
+  const plLoaded = await alice.call('GET', '/api/playlist?id=' + plNewId);
+  const plItemsBefore = ((plLoaded.data && plLoaded.data.items) || []).length;
+  ok('the playlist holds the track', plItemsBefore === 1, JSON.stringify(plItemsBefore));
+  const plRenamed = await alice.call('POST', '/api/playlist/save', { id: plNewId, name: 'Renamed ' + stamp });
+  ok('renaming a playlist keeps its tracks', plRenamed.status === 200 && plRenamed.data.count === 1,
+    JSON.stringify(plRenamed.data && plRenamed.data.count));
+  const plFresh = await alice.call('GET', '/api/playlist?id=' + plNewId);
+  ok('the tracks are still there after a rename',
+    ((plFresh.data && plFresh.data.items) || []).length === 1,
+    JSON.stringify((plFresh.data || {}).name));
+  // an id that belongs to nobody must be refused, not silently duplicated
+  const plGhost = await alice.call('POST', '/api/playlist/save', { id: 999999, name: 'ghost' });
+  ok('saving someone else\'s playlist id is refused', plGhost.status === 404,
+    String(plGhost.status));
+  await alice.call('POST', '/api/playlist/delete', { id: plNewId });
 
   // ---- edit history: the version being replaced is kept, the live one is not
   const hist1 = await alice.call('GET', '/api/post/edits?id=' + postId);
@@ -2088,25 +2163,34 @@ async function main() {
 
     // ---- orphan cleanup: a preview that deletes nothing, then a delete that
     // re-scans instead of trusting the browser's list.
-    // A purged account is the honest source of an orphan: its rows go, its files
-    // stay, because a purge that also removes bytes cannot be undone. That is
-    // exactly the wreckage this tool exists to clear up.
+    // The honest source of an orphan is a post whose picture was replaced and which
+    // was then deleted: the revision that held the old picture goes with the post,
+    // and the file it pointed at is left behind. That is exactly the wreckage this
+    // tool exists to clear up.
+    const orphanPost = await alice.call('POST', '/api/post', { body: 'orphan source', image: PNG });
+    const orphanPostId = orphanPost.data.post.id;
+    const orphanUrl = String(orphanPost.data.post.image);
+    const orphanPath = orphanUrl.substring('/media/'.length);
+    await alice.call('POST', '/api/post/edit', { id: orphanPostId, body: 'orphan source', imageAction: 'replace', image: PNG });
+    await alice.call('POST', '/api/post/delete', { id: orphanPostId });
+    ok('the replaced picture is served after the post is gone',
+      (await fetch(BASE + orphanUrl)).status === 200, orphanUrl);
+
+    // and a purged account now takes its files with it: the fix that removed the old
+    // orphan source, asserted so it cannot come back
     const orphanOwner = new Client('orphan-owner');
     const orphanReg = await orphanOwner.register('orphan_' + stamp, 'orphan-password-1', 'Orphan Owner');
-    ok('a throwaway account for the cleanup test', orphanReg.status === 200, String(orphanReg.status));
+    ok('a throwaway account for the purge test', orphanReg.status === 200, String(orphanReg.status));
     const orphanAvatar = await orphanOwner.call('POST', '/api/avatar', { data: PNG });
-    ok('the throwaway account has an avatar', orphanAvatar.status === 200 &&
-      String(orphanAvatar.data.avatar).indexOf('/media/avatars/') === 0, String(orphanAvatar.status));
-    const orphanUrl = String(orphanAvatar.data.avatar);
-    const orphanPath = orphanUrl.substring('/media/'.length);
-    ok('the avatar is served while the account exists',
-      (await fetch(BASE + orphanUrl)).status === 200, orphanUrl);
+    const purgeUrl = String(orphanAvatar.data.avatar);
+    ok('the purge test account has an avatar', purgeUrl.indexOf('/media/avatars/') === 0, purgeUrl);
     const purged = await admin.call('POST', '/api/admin/user', { id: orphanOwner.user.id, action: 'purge' });
     ok('the throwaway account is purged', purged.status === 200, String(purged.status));
-    ok('the purge leaves the file on disk', (await fetch(BASE + orphanUrl)).status === 200, orphanUrl);
+    ok('a purge takes the account\'s files with it',
+      (await fetch(BASE + purgeUrl)).status === 404, purgeUrl);
 
     const auditNow = await admin.call('GET', '/api/admin/storage?limit=100');
-    ok('the audit calls the purged avatar unreferenced',
+    ok('the audit calls the replaced picture unreferenced',
       (auditNow.data.orphans || []).some(o => o.path === orphanPath),
       JSON.stringify((auditNow.data.orphans || []).map(o => o.path).slice(0, 5)));
 
@@ -2248,6 +2332,38 @@ async function main() {
     const goneHist = await alice.call('GET', '/api/post/edits?id=' + doomedId);
     ok('deleting a post takes its history with it', goneHist.status === 404,
       String(goneHist.status));
+
+    // ---- invite-only must actually close registration
+    const inviteOn = await admin.call('POST', '/api/admin/settings/save',
+      { site: { inviteOnly: true, inviteCode: '' } });
+    ok('invite-only can be switched on', inviteOn.status === 200, String(inviteOn.status));
+    const blocked = await new Client('invite-test').register('invite_' + stamp, 'invite-password-1');
+    ok('invite-only with no code set refuses registration', blocked.status === 403, String(blocked.status));
+    // and a real code works, so the switch is not just "everything is closed"
+    await admin.call('POST', '/api/admin/settings/save', { site: { inviteCode: 'SUITE-' + stamp } });
+    const wrongCode = await new Client('invite-bad').register('invite2_' + stamp, 'invite-password-1');
+    ok('a wrong invite code is refused', wrongCode.status === 403, String(wrongCode.status));
+    const goodCode = await new Client('invite-good')
+      .register('invite3_' + stamp, 'invite-password-1', 'Invited', 'SUITE-' + stamp);
+    ok('the right invite code lets the account through', goodCode.status === 200, String(goodCode.status));
+    await admin.call('POST', '/api/admin/settings/save',
+      { site: { inviteOnly: false, inviteCode: '' } });
+
+    // ---- an admin edit that fails validation must change nothing
+    const atomicTarget = new Client('atomic-target');
+    const atomicReg = await atomicTarget.register('atomic_' + stamp, 'atomic-password-1', 'Atomic Before');
+    const atomicId = atomicReg.data && atomicReg.data.user && atomicReg.data.user.id;
+    const halfEdit = await admin.call('POST', '/api/admin/user',
+      { id: atomicId, action: 'edit', displayName: 'Atomic After', email: 'not-an-email' });
+    ok('a bad e-mail is refused', halfEdit.status === 400, String(halfEdit.status));
+    const atomicNow = await admin.call('GET', '/api/admin/user?id=' + atomicId);
+    ok('a refused edit leaves the name alone',
+      atomicNow.data.user.displayName === 'Atomic Before',
+      JSON.stringify(atomicNow.data.user.displayName));
+    const goodEdit = await admin.call('POST', '/api/admin/user',
+      { id: atomicId, action: 'edit', displayName: 'Atomic After', email: 'atomic@example.com' });
+    ok('a valid edit applies', goodEdit.status === 200 &&
+      goodEdit.data.user.displayName === 'Atomic After', String(goodEdit.status));
 
     const logs = await admin.call('GET', '/api/admin/logs?limit=20');
     ok('admin logs', logs.status === 200 && Array.isArray(logs.data.entries), '');

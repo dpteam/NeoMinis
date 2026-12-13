@@ -600,9 +600,14 @@ namespace Social.Web
                 if (target.Role == "admin" && _cfg.ProtectLastAdmin && _store.CountAdmins() <= 1)
                     throw new ApiException(400, "last-admin", "Cannot delete the last administrator");
                 string gone = "@" + target.Username;
+                // the files the records own, collected before the records are gone;
+                // a purge that leaves a hundred pictures on disk is not a purge
+                List<string> files = _store.MediaFilesOf(target.Id);
                 int records = _store.HardDeleteUser(target.Id);
                 _sessions.RemoveForUser(target.Id, null);
-                Log.Warn("ADMIN", "@" + ctx.User.Username + " purged " + gone + " (" + records + " records)");
+                for (int i = 0; i < files.Count; i++) _media.Delete(files[i]);
+                Log.Warn("ADMIN", "@" + ctx.User.Username + " purged " + gone + " (" + records +
+                         " records, " + files.Count + " files)");
                 JsonBuilder p = new JsonBuilder(256);
                 p.BeginObject();
                 p.Prop("deleted", true);
@@ -612,16 +617,24 @@ namespace Social.Web
             }
             else if (action == "edit")
             {
+                // Validate everything into locals first, then assign in one go. The
+                // old version wrote displayName and status, then threw on a bad e-mail
+                // - leaving memory changed, the file unchanged, and the editor showing
+                // a name that would vanish on the next restart.
+                string newName = null, newStatus = null, newEmail = null;
+                string newPersona = null, newMood = null, newPrivacy = null;
+                bool? newHideOnline = null;
+
                 if (ctx.Body.ContainsKey("displayName"))
-                    target.DisplayName = Util.DisplayName(BodyStr(ctx, "displayName", ""), target.Username, _cfg.MaxNameLength);
+                    newName = Util.DisplayName(BodyStr(ctx, "displayName", ""), target.Username, _cfg.MaxNameLength);
                 if (ctx.Body.ContainsKey("status"))
-                    target.Status = Util.SingleLine(BodyStr(ctx, "status", ""), _cfg.MaxStatusLength);
+                    newStatus = Util.SingleLine(BodyStr(ctx, "status", ""), _cfg.MaxStatusLength);
                 if (ctx.Body.ContainsKey("email"))
                 {
                     string email = BodyStr(ctx, "email", "").Trim();
                     if (email.Length > 0 && !Util.IsValidEmail(email))
                         throw new ApiException(400, "bad-email", "Bad email address");
-                    target.Email = Util.SingleLine(email, 160);
+                    newEmail = Util.SingleLine(email, 160);
                 }
                 if (ctx.Body.ContainsKey("persona"))
                 {
@@ -632,21 +645,30 @@ namespace Social.Web
                         for (int i = 0; i < AiEngine.Personas.Length; i++) if (AiEngine.Personas[i] == persona) known = true;
                         if (!known) throw new ApiException(400, "bad-persona", "Unknown persona");
                     }
-                    target.Persona = persona;
+                    newPersona = persona;
                 }
                 if (ctx.Body.ContainsKey("mood"))
                 {
                     string mood = BodyStr(ctx, "mood", "").Trim().ToLowerInvariant();
                     if (mood != "" && mood != "happy" && mood != "sad" && mood != "neutral")
                         throw new ApiException(400, "bad-mood", "Unknown mood");
-                    target.Mood = mood;
+                    newMood = mood;
                 }
-                if (ctx.Body.ContainsKey("hideOnline")) target.HideOnline = Json.GetBool(ctx.Body, "hideOnline", target.HideOnline);
+                if (ctx.Body.ContainsKey("hideOnline"))
+                    newHideOnline = Json.GetBool(ctx.Body, "hideOnline", target.HideOnline);
                 if (ctx.Body.ContainsKey("privacy"))
                 {
                     string p = BodyStr(ctx, "privacy", "").Trim().ToLowerInvariant();
-                    if (p == "public" || p == "friends" || p == "private") target.Privacy = p;
+                    if (p == "public" || p == "friends" || p == "private") newPrivacy = p;
                 }
+
+                if (newName != null) target.DisplayName = newName;
+                if (newStatus != null) target.Status = newStatus;
+                if (newEmail != null) target.Email = newEmail;
+                if (newPersona != null) target.Persona = newPersona;
+                if (newMood != null) target.Mood = newMood;
+                if (newHideOnline != null) target.HideOnline = newHideOnline.Value;
+                if (newPrivacy != null) target.Privacy = newPrivacy;
                 _store.MarkUserDirty(target);
                 Log.Info("ADMIN", "@" + ctx.User.Username + " edited @" + target.Username);
             }

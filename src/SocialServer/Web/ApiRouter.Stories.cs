@@ -183,6 +183,12 @@ namespace Social.Web
             Story s = _store.FindStory(id);
             if (s == null || s.Expires <= DateTime.UtcNow)
                 throw new ApiException(404, "no-story", "Story not found or expired");
+            // the same visibility gate the story itself uses: without it, anybody who
+            // guessed an id could write themselves into a private profile's "seen by"
+            // list, and every other story mutation already checks this
+            User author = _store.FindUser(s.Author);
+            if (author == null || !CanViewProfile(ctx.User, author))
+                throw new ApiException(403, "private", "This story is not visible to you");
             _store.MarkStorySeen(id, ctx.User.Id);
 
             JsonBuilder b = new JsonBuilder(128);

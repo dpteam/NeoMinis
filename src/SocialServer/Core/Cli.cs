@@ -21,6 +21,9 @@ namespace Social.Core
         private readonly AiEngine _ai;
         private readonly AiRunner _runner;
         private readonly StringBuilder _out = new StringBuilder(4096);
+        // deleting an account from the console must take its pictures with it, the
+        // same way the self-delete and the admin purge do
+        private readonly MediaStore _media;
 
         public Cli(Config cfg, SocialStore store, AiEngine ai, AiRunner runner)
         {
@@ -28,6 +31,7 @@ namespace Social.Core
             _store = store;
             _ai = ai;
             _runner = runner;
+            _media = new MediaStore(cfg);
         }
 
         public bool ShouldQuit { get; private set; }
@@ -292,9 +296,11 @@ namespace Social.Core
                     return;
                 }
                 string name = "@" + u.Username;
+                List<string> files = _store.MediaFilesOf(u.Id);
                 int removed = _store.HardDeleteUser(u.Id);
+                for (int i = 0; i < files.Count; i++) _media.Delete(files[i]);
                 _store.SaveNow();
-                Say("deleted " + name + " and " + (removed - 1) + " related records");
+                Say("deleted " + name + " and " + (removed - 1) + " related records, " + files.Count + " files");
                 Log.Warn("CLI", "hard-deleted " + name + " via console");
                 return;
             }
@@ -432,13 +438,17 @@ namespace Social.Core
             }
 
             int records = 0;
+            int files = 0;
             for (int i = 0; i < victims.Count; i++)
             {
+                // collected before the rows go, or the paths are lost with them
+                List<string> owned = _store.MediaFilesOf(victims[i].Id);
                 records += _store.HardDeleteUser(victims[i].Id);
+                for (int k = 0; k < owned.Count; k++) { _media.Delete(owned[k]); files++; }
                 if ((i + 1) % 50 == 0) Say("  deleted " + (i + 1) + "/" + victims.Count + "...");
             }
             _store.SaveNow();
-            Say("deleted " + victims.Count + " accounts, " + records + " records total");
+            Say("deleted " + victims.Count + " accounts, " + records + " records, " + files + " files total");
             Log.Warn("CLI", "purged " + victims.Count + " imported AI accounts via console");
         }
 

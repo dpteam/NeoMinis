@@ -29,12 +29,14 @@ namespace Social.Web
                 .Prop("defaultTheme", _cfg.DefaultTheme)
                 .Prop("registration", _cfg.Registration)
                 .Prop("inviteOnly", _cfg.InviteOnly)
+                .Prop("inviteCode", _cfg.InviteCode)
                 .Prop("accountsPerIp", _cfg.AccountsPerIp)
                 .Prop("guestMode", _cfg.GuestMode)
                 .Prop("guestPassword", _cfg.GuestPassword)
                 .Prop("kioskMode", _cfg.KioskMode)
                 .Prop("kioskIdleSec", _cfg.KioskIdleSec)
                 .Prop("firstUserAdmin", _cfg.FirstUserAdmin)
+                .Prop("defaultSound", _cfg.DefaultSound)
                 .Prop("allowAccountDelete", _cfg.AllowAccountDelete)
                 .EndObject();
 
@@ -59,6 +61,13 @@ namespace Social.Web
                 .Prop("postsPer10Min", _cfg.PostsPer10Min)
                 .Prop("commentsPer10Min", _cfg.CommentsPer10Min)
                 .Prop("messagesPerMin", _cfg.MessagesPerMin)
+                .Prop("likesPerMin", _cfg.LikesPerMin)
+                .Prop("searchPerMin", _cfg.SearchPerMin)
+                .Prop("reportsPerHour", _cfg.ReportsPerHour)
+                .Prop("maxNameLength", _cfg.MaxNameLength)
+                .Prop("maxStatusLength", _cfg.MaxStatusLength)
+                .Prop("maxBioLength", _cfg.MaxBioLength)
+                .Prop("maxUsernameLength", _cfg.MaxUsernameLength)
                 .Prop("maxPostLength", _cfg.MaxPostLength)
                 .Prop("maxCommentLength", _cfg.MaxCommentLength)
                 .Prop("maxMessageLength", _cfg.MaxMessageLength)
@@ -251,6 +260,13 @@ namespace Social.Web
                     _cfg.InviteOnly = Json.GetBool(site, "inviteOnly", _cfg.InviteOnly);
                     _cfg.SetIniValue("site", "inviteOnly", _cfg.InviteOnly ? "true" : "false");
                 }
+                if (site.ContainsKey("inviteCode"))
+                {
+                    // a code with whitespace in it is a support ticket waiting to
+                    // happen, and it is compared verbatim
+                    _cfg.InviteCode = Util.SingleLine(Json.GetString(site, "inviteCode", _cfg.InviteCode), 64).Trim();
+                    _cfg.SetIniValue("site", "inviteCode", _cfg.InviteCode);
+                }
                 if (site.ContainsKey("accountsPerIp"))
                 {
                     int perIp = Json.GetInt(site, "accountsPerIp", _cfg.AccountsPerIp);
@@ -263,6 +279,11 @@ namespace Social.Web
                 {
                     _cfg.FirstUserAdmin = Json.GetBool(site, "firstUserAdmin", _cfg.FirstUserAdmin);
                     _cfg.SetIniValue("site", "firstUserAdmin", _cfg.FirstUserAdmin ? "true" : "false");
+                }
+                if (site.ContainsKey("defaultSound"))
+                {
+                    _cfg.DefaultSound = Json.GetBool(site, "defaultSound", _cfg.DefaultSound);
+                    _cfg.SetIniValue("site", "defaultSound", _cfg.DefaultSound ? "true" : "false");
                 }
                 if (site.ContainsKey("allowAccountDelete"))
                 {
@@ -373,6 +394,13 @@ namespace Social.Web
                 ApplyLimit(limits, "registrationsPerHour", _cfg.RegistrationsPerHour, 1, delegate(int v) { _cfg.RegistrationsPerHour = v; });
                 ApplyLimit(limits, "postsPer10Min", _cfg.PostsPer10Min, 1, delegate(int v) { _cfg.PostsPer10Min = v; });
                 ApplyLimit(limits, "commentsPer10Min", _cfg.CommentsPer10Min, 1, delegate(int v) { _cfg.CommentsPer10Min = v; });
+                ApplyLimit(limits, "likesPerMin", _cfg.LikesPerMin, 1, delegate(int v) { _cfg.LikesPerMin = v; });
+                ApplyLimit(limits, "searchPerMin", _cfg.SearchPerMin, 1, delegate(int v) { _cfg.SearchPerMin = v; });
+                ApplyLimit(limits, "reportsPerHour", _cfg.ReportsPerHour, 1, delegate(int v) { _cfg.ReportsPerHour = v; });
+                ApplyLimit(limits, "maxNameLength", _cfg.MaxNameLength, 4, delegate(int v) { _cfg.MaxNameLength = v; });
+                ApplyLimit(limits, "maxStatusLength", _cfg.MaxStatusLength, 10, delegate(int v) { _cfg.MaxStatusLength = v; });
+                ApplyLimit(limits, "maxBioLength", _cfg.MaxBioLength, 0, delegate(int v) { _cfg.MaxBioLength = v; });
+                ApplyLimit(limits, "maxUsernameLength", _cfg.MaxUsernameLength, 4, delegate(int v) { _cfg.MaxUsernameLength = v; });
                 ApplyLimit(limits, "messagesPerMin", _cfg.MessagesPerMin, 1, delegate(int v) { _cfg.MessagesPerMin = v; });
                 ApplyLimit(limits, "maxPostLength", _cfg.MaxPostLength, 200, delegate(int v) { _cfg.MaxPostLength = v; });
                 ApplyLimit(limits, "maxCommentLength", _cfg.MaxCommentLength, 100, delegate(int v) { _cfg.MaxCommentLength = v; });

@@ -109,7 +109,7 @@ namespace Social.Web
             string topic = Util.SingleLine(BodyStr(ctx, "topic", ""), 120);
 
             Channel c = _store.CreateChannel(ctx.User.Id, name, topic);
-            if (c == null) throw new ApiException(503, "read-only", "Storage is read-only right now");
+            if (c == null) throw new ApiException(409, "name-taken", "A channel with that name already exists");
             Log.Info("CALL", "@" + ctx.User.Username + " created channel #" + c.Name);
 
             JsonBuilder b = new JsonBuilder(1024);
