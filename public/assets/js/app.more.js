@@ -4282,6 +4282,7 @@
 
       // orphans
       var orphans = data.orphans || [];
+      var cleanupDays = data.cleanupDays === undefined ? 7 : data.cleanupDays;
       html += '<div class="card"><div class="card-h">' + UI.icon('broom') + ' ' + T('admin.orphans') +
         '<span class="right tiny muted">' + data.orphanCount + ' · ' + UI.bytes(data.orphanBytes) + '</span></div><div class="card-b">' +
         '<div class="tiny muted" style="margin-bottom:8px">' + T('admin.orphansHint') + '</div>';
@@ -4296,6 +4297,21 @@
         }
         html += '</tbody></table></div>';
       }
+
+      // cleanup: preview first, delete second. The delete button is born disabled
+      // and only a preview can wake it, because a one-click broom on a live server
+      // is how a photograph nobody backed up disappears for good.
+      html += '<hr>' +
+        '<div style="margin:10px 0 4px"><b>' + UI.icon('broom') + ' ' + T('admin.orphanCleanup') + '</b></div>' +
+        '<div class="tiny muted" style="margin-bottom:8px">' + T('admin.orphanCleanupHint') + '</div>' +
+        '<div class="inline-fields">' +
+        '<div class="field" style="margin-bottom:0"><label>' + T('admin.orphanOlderThan') + '</label>' +
+        '<input class="input" id="store-days" type="number" min="0" max="3650" value="' + cleanupDays + '"></div>' +
+        '<div class="field" style="margin-bottom:0;display:flex;align-items:flex-end;gap:6px">' +
+        '<button class="btn" id="store-preview">' + UI.icon('magnifying-glass') + ' ' + T('admin.orphanPreview') + '</button>' +
+        '<button class="btn btn-danger" id="store-delete" disabled>' + UI.icon('trash') + ' ' + T('admin.orphanDelete') + '</button>' +
+        '</div></div>' +
+        '<div id="store-preview-box" style="margin-top:8px"></div>';
       html += '</div></div>';
 
       // broken references
@@ -4318,6 +4334,93 @@
         '<button class="btn btn-xs" id="adm-storage-refresh">' + UI.icon('rotate') + ' ' + T('admin.rescan') + '</button></div>' + html;
       var refresh = document.getElementById('adm-storage-refresh');
       if (refresh) refresh.addEventListener('click', function () { adminStorage(body); });
+
+      // the cleanup form. `previewed` is the only thing that arms the delete
+      // button, and it holds the days the preview actually ran with: changing the
+      // number afterwards disarms it again, so the button can never delete with a
+      // threshold nobody looked at.
+      var daysInput = document.getElementById('store-days');
+      var previewBtn = document.getElementById('store-preview');
+      var deleteBtn = document.getElementById('store-delete');
+      var previewBox = document.getElementById('store-preview-box');
+      var previewed = -1;
+
+      function disarm() {
+        previewed = -1;
+        deleteBtn.disabled = true;
+        deleteBtn.innerHTML = UI.icon('trash') + ' ' + T('admin.orphanDelete');
+      }
+
+      daysInput.addEventListener('input', function () {
+        if (previewed >= 0) {
+          disarm();
+          previewBox.innerHTML = '<div class="tiny muted">' + T('admin.orphanPreviewStale') + '</div>';
+        }
+      });
+
+      previewBtn.addEventListener('click', function () {
+        var days = Math.max(0, Math.min(3650, Number(daysInput.value) || 0));
+        daysInput.value = days;
+        previewBtn.disabled = true;
+        previewBox.innerHTML = '<div class="center" style="padding:10px">' + UI.spinner() + '</div>';
+        Api.request('POST', '/api/admin/storage/orphans/preview', { olderThanDays: days }, function (e, d) {
+          previewBtn.disabled = false;
+          if (e) {
+            disarm();
+            previewBox.innerHTML = '<div class="alert err">' + UI.esc(Api.errorText(e)) + '</div>';
+            return;
+          }
+          if (!d.count) {
+            disarm();
+            previewBox.innerHTML = '<div class="tiny muted">' +
+              UI.esc(T('admin.orphanNone', days)) + '</div>';
+            return;
+          }
+          var list = d.files || [];
+          var out = '<div class="tiny" style="margin-bottom:6px">' +
+            UI.esc(T('admin.orphanWouldGo', d.count, UI.bytes(d.bytes))) + '</div>';
+          out += '<div class="table-wrap"><table class="table"><thead><tr><th>' + T('admin.path') + '</th><th>' +
+            T('admin.size') + '</th><th>' + T('admin.modified') + '</th></tr></thead><tbody>';
+          for (var i = 0; i < list.length; i++) {
+            out += '<tr><td>' + UI.esc(list[i].path) + '</td><td>' + UI.bytes(list[i].bytes) +
+              '</td><td class="tiny muted">' + UI.formatDate(list[i].modified) + '</td></tr>';
+          }
+          out += '</tbody></table></div>';
+          if (d.count > list.length)
+            out += '<div class="tiny muted" style="margin-top:6px">' +
+              UI.esc(T('admin.orphanListed', list.length, d.count)) + '</div>';
+          if (d.capped)
+            out += '<div class="alert warn" style="margin-top:6px">' +
+              UI.esc(T('admin.orphanCapped', d.limit, d.count)) + '</div>';
+          previewBox.innerHTML = out;
+          previewed = days;
+          deleteBtn.disabled = false;
+          deleteBtn.innerHTML = UI.icon('trash') + ' ' + T('admin.orphanDeleteN', d.count, UI.bytes(d.bytes));
+        });
+      });
+
+      deleteBtn.addEventListener('click', function () {
+        if (previewed < 0) return;
+        deleteBtn.disabled = true;
+        previewBtn.disabled = true;
+        Api.request('POST', '/api/admin/storage/orphans/delete', { olderThanDays: previewed }, function (e, d) {
+          previewBtn.disabled = false;
+          if (e) {
+            previewBox.innerHTML = '<div class="alert err">' + UI.esc(Api.errorText(e)) + '</div>';
+            disarm();
+            return;
+          }
+          var msg = d.deleted
+            ? T('admin.orphanDeleted', d.deleted, UI.bytes(d.bytes))
+            : T('admin.orphanDeletedNone');
+          if (d.remaining > 0) msg += ' ' + T('admin.orphanMoreLeft', d.remaining);
+          UI.toast(msg, d.deleted ? 'ok' : 'info');
+          SoundFX.play(d.deleted ? 'success' : 'click');
+          // a rescan is the honest thing to show: the numbers on this page are
+          // now out of date by exactly what was just removed
+          adminStorage(body);
+        });
+      });
     });
   }
 
@@ -5021,6 +5124,11 @@
         field('cfg-backupmin', T('admin.backupInterval'), st.backupIntervalMin, 'number', ' min="0"') +
         field('cfg-backupkeep', T('admin.backupKeep'), st.backupKeep, 'number', ' min="1"') +
         '</div>' +
+        '<div class="inline-fields">' +
+        field('cfg-cleandays', T('admin.storageCleanupDays'), ui.storageCleanupDays, 'number', ' min="0" max="3650"') +
+        field('cfg-cleanmax', T('admin.storageCleanupMax'), ui.storageCleanupMax, 'number', ' min="1" max="5000"') +
+        '</div>' +
+        '<div class="hint" style="margin:-4px 0 8px">' + T('admin.storageCleanupHint') + '</div>' +
         field('cfg-debounce', T('admin.saveDebounce'), st.saveDebounceMs, 'number', ' min="100"') +
         check('cfg-readonly', T('admin.readOnlyOnError'), st.readOnlyOnError) +
         '</div>';
@@ -5152,7 +5260,9 @@
             skinLocked: document.getElementById('cfg-skinlock').checked,
             skinSchedule: App.val('cfg-skinschedule'),
             effectsEnabled: document.getElementById('cfg-effects').checked,
-            notifyWaitSec: Number(App.val('cfg-notifywait'))
+            notifyWaitSec: Number(App.val('cfg-notifywait')),
+            storageCleanupDays: Number(App.val('cfg-cleandays')),
+            storageCleanupMax: Number(App.val('cfg-cleanmax'))
           },
           logging: {
             level: App.val('cfg-loglevel'),

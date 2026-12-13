@@ -1972,6 +1972,11 @@ async function main() {
   ok('admin API hidden on the public board', adminOnPublic.status === 404, String(adminOnPublic.status));
   const storageOnPublic = await alice.call('GET', '/api/admin/storage');
   ok('storage audit hidden on the public board', storageOnPublic.status === 404, String(storageOnPublic.status));
+  const cleanupOnPublic = await alice.call('POST', '/api/admin/storage/orphans/preview', { olderThanDays: 0 });
+  ok('orphan cleanup hidden on the public board', cleanupOnPublic.status === 404, String(cleanupOnPublic.status));
+  const cleanupDeleteOnPublic = await alice.call('POST', '/api/admin/storage/orphans/delete', { olderThanDays: 0 });
+  ok('orphan delete hidden on the public board', cleanupDeleteOnPublic.status === 404,
+    String(cleanupDeleteOnPublic.status));
 
   let admin = null;
   if (ADMIN_BASE) {
@@ -2004,6 +2009,14 @@ async function main() {
     const storageForbidden = bobLogin.status === 200 ? await bobAdmin.call('GET', '/api/admin/storage') : null;
     ok('storage audit closed for users', storageForbidden !== null && storageForbidden.status === 403,
       storageForbidden ? String(storageForbidden.status) : 'login failed');
+    const previewForbidden = bobLogin.status === 200
+      ? await bobAdmin.call('POST', '/api/admin/storage/orphans/preview', { olderThanDays: 0 }) : null;
+    ok('orphan preview closed for users', previewForbidden !== null && previewForbidden.status === 403,
+      previewForbidden ? String(previewForbidden.status) : 'login failed');
+    const deleteForbidden = bobLogin.status === 200
+      ? await bobAdmin.call('POST', '/api/admin/storage/orphans/delete', { olderThanDays: 0 }) : null;
+    ok('orphan delete closed for users', deleteForbidden !== null && deleteForbidden.status === 403,
+      deleteForbidden ? String(deleteForbidden.status) : 'login failed');
     const banned = await admin.call('POST', '/api/admin/user', { id: bob.user.id, action: 'ban', reason: 'test', days: 1 });
     ok('admin can ban', banned.status === 200 && banned.data.user.banned === true, String(banned.status));
 
@@ -2063,12 +2076,100 @@ async function main() {
       JSON.stringify([(storage.data.biggest || []).length, (storage.data.orphans || []).length]));
     ok('the audit reports unreferenced bytes as a number',
       typeof storage.data.orphanBytes === 'number' && typeof storage.data.orphanCount === 'number', '');
+    ok('the audit carries the cleanup defaults the panel opens on',
+      storage.data.cleanupDays >= 0 && storage.data.cleanupMax >= 1,
+      JSON.stringify([storage.data.cleanupDays, storage.data.cleanupMax]));
     // a picture was uploaded earlier in this run, so the audit must not call it broken
     ok('every missing-file entry names a path and a record',
       (storage.data.missing || []).every(m => m.path && m.where),
       JSON.stringify((storage.data.missing || []).slice(0, 3)));
     ok('the missing count matches the list', storage.data.missingCount === (storage.data.missing || []).length,
       storage.data.missingCount + ' vs ' + (storage.data.missing || []).length);
+
+    // ---- orphan cleanup: a preview that deletes nothing, then a delete that
+    // re-scans instead of trusting the browser's list.
+    // A purged account is the honest source of an orphan: its rows go, its files
+    // stay, because a purge that also removes bytes cannot be undone. That is
+    // exactly the wreckage this tool exists to clear up.
+    const orphanOwner = new Client('orphan-owner');
+    const orphanReg = await orphanOwner.register('orphan_' + stamp, 'orphan-password-1', 'Orphan Owner');
+    ok('a throwaway account for the cleanup test', orphanReg.status === 200, String(orphanReg.status));
+    const orphanAvatar = await orphanOwner.call('POST', '/api/avatar', { data: PNG });
+    ok('the throwaway account has an avatar', orphanAvatar.status === 200 &&
+      String(orphanAvatar.data.avatar).indexOf('/media/avatars/') === 0, String(orphanAvatar.status));
+    const orphanUrl = String(orphanAvatar.data.avatar);
+    const orphanPath = orphanUrl.substring('/media/'.length);
+    ok('the avatar is served while the account exists',
+      (await fetch(BASE + orphanUrl)).status === 200, orphanUrl);
+    const purged = await admin.call('POST', '/api/admin/user', { id: orphanOwner.user.id, action: 'purge' });
+    ok('the throwaway account is purged', purged.status === 200, String(purged.status));
+    ok('the purge leaves the file on disk', (await fetch(BASE + orphanUrl)).status === 200, orphanUrl);
+
+    const auditNow = await admin.call('GET', '/api/admin/storage?limit=100');
+    ok('the audit calls the purged avatar unreferenced',
+      (auditNow.data.orphans || []).some(o => o.path === orphanPath),
+      JSON.stringify((auditNow.data.orphans || []).map(o => o.path).slice(0, 5)));
+
+    // a live row, to prove the cleanup never touches what is still referenced
+    const kept = await alice.call('POST', '/api/avatar', { data: PNG });
+    ok('a referenced avatar for the same test',
+      kept.status === 200 && String(kept.data.avatar).indexOf('/media/avatars/') === 0, String(kept.status));
+    const keptUrl = String(kept.data.avatar);
+    const keptPath = keptUrl.substring('/media/'.length);
+
+    // the age filter: one day keeps a file written a minute ago out of the list
+    const freshPreview = await admin.call('POST', '/api/admin/storage/orphans/preview', { olderThanDays: 1 });
+    ok('the orphan preview answers', freshPreview.status === 200 &&
+      typeof freshPreview.data.count === 'number' && Array.isArray(freshPreview.data.files),
+      String(freshPreview.status));
+    ok('a fresh orphan is not a candidate at one day',
+      !(freshPreview.data.files || []).some(f => f.path === orphanPath), String(freshPreview.data.count));
+    ok('the preview deletes nothing',
+      (await fetch(BASE + orphanUrl)).status === 200, orphanUrl);
+    ok('a referenced file is never a candidate',
+      !(freshPreview.data.files || []).some(f => f.path === keptPath), keptPath);
+
+    const zeroPreview = await admin.call('POST', '/api/admin/storage/orphans/preview', { olderThanDays: 0 });
+    ok('the same file is a candidate at zero days',
+      (zeroPreview.data.files || []).some(f => f.path === orphanPath), String(zeroPreview.data.count));
+    ok('the preview reports the totals it would remove',
+      zeroPreview.data.count >= 1 && zeroPreview.data.bytes > 0 &&
+      (zeroPreview.data.files || []).every(f => f.path && f.bytes > 0 && f.modified),
+      JSON.stringify([zeroPreview.data.count, zeroPreview.data.bytes]));
+    ok('the preview echoes the age it used',
+      freshPreview.data.olderThanDays === 1 && zeroPreview.data.olderThanDays === 0,
+      JSON.stringify([freshPreview.data.olderThanDays, zeroPreview.data.olderThanDays]));
+    ok('the second preview still deletes nothing',
+      (await fetch(BASE + orphanUrl)).status === 200, orphanUrl);
+
+    // a stale browser list cannot force a delete: the age is re-checked, not trusted
+    const stale = await admin.call('POST', '/api/admin/storage/orphans/delete', {
+      olderThanDays: 3650, paths: [orphanPath, keptPath]
+    });
+    ok('a stale list cannot force a delete', stale.status === 200 && stale.data.deleted === 0,
+      JSON.stringify(stale.data && stale.data.deleted));
+    ok('the file named in the stale list is still served',
+      (await fetch(BASE + orphanUrl)).status === 200, orphanUrl);
+
+    // the real thing: re-scan, delete only what is still unreferenced and old enough
+    const del = await admin.call('POST', '/api/admin/storage/orphans/delete', {
+      olderThanDays: 0, paths: [keptPath]
+    });
+    ok('the delete answers with what it removed', del.status === 200 &&
+      typeof del.data.deleted === 'number' && typeof del.data.bytes === 'number', String(del.status));
+    ok('the delete counts only files that left the disk', del.data.deleted >= 1 && del.data.bytes >= 1,
+      JSON.stringify([del.data.deleted, del.data.bytes]));
+    ok('the orphan is gone afterwards', (await fetch(BASE + orphanUrl)).status === 404,
+      'deleted ' + del.data.deleted);
+    ok('the delete leaves a referenced file alone',
+      (await fetch(BASE + keptUrl)).status === 200, keptUrl);
+    ok('the delete reports its cap and what is left',
+      del.data.limit >= 1 && typeof del.data.remaining === 'number' &&
+      del.data.capped === (del.data.eligible > del.data.limit),
+      JSON.stringify([del.data.limit, del.data.eligible, del.data.remaining]));
+    ok('the audit is clean of the deleted file',
+      !((await admin.call('GET', '/api/admin/storage?limit=100')).data.orphans || [])
+        .some(o => o.path === orphanPath), orphanPath);
 
     // ---- sticker pack moderation
     // a fresh pack, because the one the suite built earlier is already deleted
@@ -2412,6 +2513,27 @@ async function main() {
     // put the shipped values back so the rest of the suite sees a normal site
     await admin.call('POST', '/api/admin/settings/save',
       { ui: { stickerPacksPerUser: 10, stickersPerPack: 60, maxStickerKB: 512 } });
+
+    // ---- the cleanup window and its per-click cap are settings, not constants
+    const cleanSave = await admin.call('POST', '/api/admin/settings/save',
+      { ui: { storageCleanupDays: 3, storageCleanupMax: 50 } });
+    ok('the cleanup settings save', cleanSave.status === 200, String(cleanSave.status));
+    const cleanNow = await admin.call('GET', '/api/admin/settings');
+    ok('the cleanup settings read back',
+      cleanNow.data.ui.storageCleanupDays === 3 && cleanNow.data.ui.storageCleanupMax === 50,
+      JSON.stringify([cleanNow.data.ui.storageCleanupDays, cleanNow.data.ui.storageCleanupMax]));
+    const cleanSilly = await admin.call('POST', '/api/admin/settings/save',
+      { ui: { storageCleanupDays: -5, storageCleanupMax: 99999 } });
+    const cleanSillyNow = await admin.call('GET', '/api/admin/settings');
+    ok('a silly cleanup setting is clamped, not stored',
+      cleanSilly.status === 200 && cleanSillyNow.data.ui.storageCleanupDays === 0 &&
+      cleanSillyNow.data.ui.storageCleanupMax === 5000,
+      JSON.stringify([cleanSillyNow.data.ui.storageCleanupDays, cleanSillyNow.data.ui.storageCleanupMax]));
+    // back to the shipped values, and the audit picks the new ones up
+    await admin.call('POST', '/api/admin/settings/save',
+      { ui: { storageCleanupDays: 7, storageCleanupMax: 500 } });
+    ok('the audit follows the saved cleanup settings',
+      (await admin.call('GET', '/api/admin/storage?limit=1')).data.cleanupDays === 7, '');
     // and the account-delete switch is a real setting
     const delOff = await admin.call('POST', '/api/admin/settings/save',
       { site: { allowAccountDelete: false } });

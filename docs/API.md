@@ -1102,7 +1102,9 @@ Administrator: additionally `user` (destructive actions), `broadcast`, `reload`,
 | POST | `/api/admin/report` | `id`, `note` | `{ ok }` |
 | POST | `/api/admin/broadcast` | `text` | `{ delivered }` |
 | GET | `/api/admin/logs` | `since`, `limit`, `level`, `category` | `{ entries[], lastSeq }` |
-| GET | `/api/admin/storage` | `limit` (cap for the lists, default 20) | media totals, `folders[]`, `biggest[]`, `orphans[]`, `missing[]` |
+| GET | `/api/admin/storage` | `limit` (cap for the lists, default 20) | media totals, `folders[]`, `biggest[]`, `orphans[]`, `missing[]`, plus `cleanupDays` / `cleanupMax` |
+| POST | `/api/admin/storage/orphans/preview` | `olderThanDays` | what a cleanup would delete: `{ olderThanDays, count, bytes, limit, capped, listed, files[] }` — deletes nothing |
+| POST | `/api/admin/storage/orphans/delete` | `olderThanDays` | `{ deleted, bytes, eligible, limit, capped, remaining, olderThanDays }` |
 | GET | `/api/admin/stickers` | `q`, `before`, `limit` | `{ packs[{ id, name, shared, owner, count, reports, preview[] }], total, hasMore, next }` |
 | POST | `/api/admin/stickers/delete` | `id`, `reason` | `{ deleted, files, closedReports }` |
 | POST | `/api/admin/reload` | — | `{ warnings[] }` (port/bind/root need a restart) |
@@ -1136,8 +1138,23 @@ attachments and albums, stories, library items, group and album covers). It answ
 four questions and nothing else: how much each folder holds, the biggest files, files
 no record references, and records whose file is gone (`missing[]`, capped at 500 so a
 wiped folder cannot produce a huge reply). It is **read-only by design** — an audit
-that also deletes is one nobody dares run on a live server. Media is not deleted when
-a post is removed or an avatar is replaced, so `orphans` is where that space shows up.
+that also deletes is one nobody dares run on a live server. Deleting a post or
+replacing an avatar removes the old file, but not every path does: an account purge
+drops the rows and leaves the pictures on disk, and a crash between the write and the
+save leaves a file nobody points at. `orphans` is where that space shows up.
+
+**Cleaning orphans** is a separate pair of calls, and neither one takes a file list
+from the client. `POST /api/admin/storage/orphans/preview` is a dry run: it re-scans,
+keeps the orphans older than `olderThanDays` (default `ui.storageCleanupDays`, 7) and
+returns them with `count` / `bytes` totals — the `files[]` list stops at 200 entries
+while the totals stay exact, so a folder of fifty thousand files cannot produce a
+fifty thousand line reply. `POST /api/admin/storage/orphans/delete` scans **again** at
+delete time and removes only files that are still unreferenced and still older than
+the threshold; a list of paths in the body is ignored, because the browser's preview
+may be minutes old and in that time a file could have become referenced. One call
+deletes at most `ui.storageCleanupMax` files (1–5000, default 500) and says so with
+`capped` / `remaining`, so a single click cleans a batch instead of emptying a folder.
+Every batch writes one `STORAGE` warning with the count and the bytes.
 
 ### Janitors (granular moderator rights)
 

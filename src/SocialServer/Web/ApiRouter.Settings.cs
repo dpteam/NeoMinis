@@ -137,6 +137,8 @@ namespace Social.Web
                 .Prop("effectsEnabled", _cfg.EffectsEnabled)
                 .Prop("font", _cfg.Font)
                 .Prop("soundPack", _cfg.SoundPack)
+                .Prop("storageCleanupDays", _cfg.StorageCleanupDays)
+                .Prop("storageCleanupMax", _cfg.StorageCleanupMax)
                 .EndObject();
 
             b.Name("logging").BeginObject()
@@ -591,6 +593,25 @@ namespace Social.Web
                 {
                     _cfg.SoundPack = Config.NormalizePack(Json.GetString(ui, "soundPack", _cfg.SoundPack));
                     _cfg.SetIniValue("ui", "soundPack", _cfg.SoundPack);
+                }
+                if (ui.ContainsKey("storageCleanupDays"))
+                {
+                    int v = Json.GetInt(ui, "storageCleanupDays", _cfg.StorageCleanupDays);
+                    if (v < 0) v = 0;
+                    if (v > 3650) v = 3650;
+                    _cfg.StorageCleanupDays = v;
+                    _cfg.SetIniValue("ui", "storageCleanupDays", v.ToString(CultureInfo.InvariantCulture));
+                }
+                if (ui.ContainsKey("storageCleanupMax"))
+                {
+                    // the cap that stops one click from emptying a folder; the
+                    // endpoint reads it again on every call, so a lower value
+                    // takes effect without a restart
+                    int v = Json.GetInt(ui, "storageCleanupMax", _cfg.StorageCleanupMax);
+                    if (v < 1) v = 1;
+                    if (v > 5000) v = 5000;
+                    _cfg.StorageCleanupMax = v;
+                    _cfg.SetIniValue("ui", "storageCleanupMax", v.ToString(CultureInfo.InvariantCulture));
                 }
             }
 
